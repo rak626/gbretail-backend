@@ -28,6 +28,7 @@
     "db:seed": "tsx prisma/seed.ts",
     "db:extensions": "tsx scripts/db-extensions.ts",
     "db:prune-sessions": "tsx scripts/prune-sessions.ts",
+    "lint": "eslint . --max-warnings 0",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
@@ -51,9 +52,11 @@
     "@types/node": "^20",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.1",
+    "eslint": "^10.16.0",
     "prisma": "^7.10.0",
     "tsx": "^4.23.15",
     "typescript": "^5",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^3.2.7",
     "wrangler": "^3.110.3"
   }

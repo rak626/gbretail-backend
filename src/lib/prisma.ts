@@ -46,7 +46,6 @@ function getWebSocketCtor(): typeof WebSocket | undefined {
   // Node fallback: lazy-require ws only when global WebSocket is missing.
   // Avoids bundling ws into Workers (where the global exists).
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const req = (globalThis as unknown as { require?: (id: string) => unknown }).require;
     if (typeof req === "function") {
       const wsMod = req("ws") as { default?: typeof WebSocket } & typeof WebSocket;
