@@ -35,14 +35,14 @@ function shopProductPrice(sp: any, mp: any): number {
 
 function validPrice(unitPrice: number, name: string): number {
   if (!Number.isFinite(unitPrice) || unitPrice < 0 || unitPrice > MAX_MONEY) {
-    throw new AppError(409, `Bad price: ${name}`);
+    throw new AppError(409, `Bad price: ${name}`, "VALIDATION");
   }
   return unitPrice;
 }
 
 function shopLine(shopId: string, sp: any, qty: number): CheckoutLine {
   if (sp.deletedAt) throw new AppError(409, "Product not available", "PRODUCT_UNAVAILABLE");
-  if (sp.shopId !== shopId) throw new AppError(403, "Product belongs to another shop");
+  if (sp.shopId !== shopId) throw new AppError(403, "Product belongs to another shop", "FORBIDDEN");
   const mp = sp.masterProduct;
   const name = mp?.name ?? sp.id;
   if (!sp.isEnabled) throw new AppError(409, `Not enabled at this shop: ${name}`, "NOT_ENABLED");
@@ -56,7 +56,7 @@ function legacyLine(shopId: string, it: any, pById: Map<string, any>, qty: numbe
   const pid = String(it.productId ?? it.shopProductId ?? "");
   const p: any = pById.get(pid);
   if (!p || p.deletedAt) throw new AppError(409, "Product not available", "PRODUCT_UNAVAILABLE");
-  if (p.shopId !== shopId) throw new AppError(403, "Product belongs to another shop");
+  if (p.shopId !== shopId) throw new AppError(403, "Product belongs to another shop", "FORBIDDEN");
   if (!p.isOnline) throw new AppError(409, `Not available online: ${p.name}`, "NOT_ONLINE");
   const unitPrice = validPrice(effectivePrice(p), p.name);
   return { kind: "legacy", ref: p.id, p, qty, unitPrice, lineTotal: round2(unitPrice * qty) };
@@ -69,7 +69,7 @@ function legacyLine(shopId: string, it: any, pById: Map<string, any>, qty: numbe
 export async function resolveCheckoutLines(items: any[], shopId: string): Promise<ResolvedCart> {
   const refs = items.map((it) => String(it?.shopProductId ?? it?.productId ?? ""));
   if (refs.some((r) => !r) || new Set(refs).size !== items.length) {
-    throw new AppError(400, "Duplicate productId in items");
+    throw new AppError(400, "Duplicate productId in items", "VALIDATION");
   }
   const spIds = [...new Set(items.map((it) => (it.shopProductId ? String(it.shopProductId) : "")).filter(Boolean))];
   const pIds = [...new Set(items.map((it) => (it.productId ? String(it.productId) : "")).filter(Boolean))];
@@ -84,7 +84,7 @@ export async function resolveCheckoutLines(items: any[], shopId: string): Promis
   let gross = 0;
   for (const it of items) {
     const qty = Number(it.qty ?? it.quantity ?? it.weight ?? 0);
-    if (!Number.isFinite(qty) || qty <= 0 || qty > 999) throw new AppError(400, "Invalid qty for item");
+    if (!Number.isFinite(qty) || qty <= 0 || qty > 999) throw new AppError(400, "Invalid qty for item", "VALIDATION");
     const sp = it.shopProductId ? spById.get(String(it.shopProductId)) : undefined;
     const line = sp ? shopLine(shopId, sp, qty) : legacyLine(shopId, it, pById, qty);
     gross = round2(gross + line.lineTotal);

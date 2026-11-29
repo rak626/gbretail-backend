@@ -23,7 +23,7 @@ counters.get("/", async (c) => {
     shopId = user.shopId;
   }
 
-  if (!shopId) return c.json({ error: "Shop not found" }, 400);
+  if (!shopId) return c.json({ error: "Shop not found", code: "NOT_FOUND" }, 400);
   const items = await prisma.counter.findMany({ where: { shopId, deletedAt: null }, orderBy: { createdAt: "asc" } });
   return c.json({ counters: items });
 });
@@ -42,13 +42,13 @@ counters.post("/", requireRole("SUPER_ADMIN", "SHOP_OWNER") as any, async (c) =>
     if (user.role === "SHOP_OWNER" || user.role === "STAFF") {
       shopId = user.shopId;
     } else if (user.role === "SUPER_ADMIN" && !shopId) {
-      return c.json({ error: "shopId required for SUPER_ADMIN" }, 400);
+      return c.json({ error: "shopId required for SUPER_ADMIN", code: "SHOP_REQUIRED" }, 400);
     }
 
-    if (!shopId) return c.json({ error: "shopId required" }, 400);
+    if (!shopId) return c.json({ error: "shopId required", code: "SHOP_REQUIRED" }, 400);
 
     const shop = await prisma.shop.findUnique({ where: { id: shopId } });
-    if (!shop || (shop as any).deletedAt || !(shop as any).isActive) return c.json({ error: "Shop not found or inactive" }, 404);
+    if (!shop || (shop as any).deletedAt || !(shop as any).isActive) return c.json({ error: "Shop not found or inactive", code: "NOT_FOUND" }, 404);
 
     if (!name) {
       const siblings = await prisma.counter.findMany({ where: { shopId, deletedAt: null }, select: { name: true } });
@@ -61,10 +61,10 @@ counters.post("/", requireRole("SUPER_ADMIN", "SHOP_OWNER") as any, async (c) =>
       while (taken.has(n)) n += 1;
       name = `Counter ${n}`;
     }
-    if (name.length > 50) return c.json({ error: "Name too long" }, 400);
+    if (name.length > 50) return c.json({ error: "Name too long", code: "VALIDATION" }, 400);
 
     const activeDup = await prisma.counter.findFirst({ where: { shopId, name, deletedAt: null } });
-    if (activeDup) return c.json({ error: "Counter name already exists in this shop" }, 409);
+    if (activeDup) return c.json({ error: "Counter name already exists in this shop", code: "CONFLICT" }, 409);
 
     // A soft-deleted counter holds the unique name — re-adding it restores
     // instead of crashing on the unique constraint. This is also what makes
@@ -90,21 +90,21 @@ counters.patch("/:id", requireRole("SUPER_ADMIN", "SHOP_OWNER") as any, async (c
   const id = c.req.param("id");
   try {
     const counter = await prisma.counter.findUnique({ where: { id } });
-    if (!counter || (counter as any).deletedAt) return c.json({ error: "Counter not found" }, 404);
-    if (user.role !== "SUPER_ADMIN" && (counter as any).shopId !== user.shopId) return c.json({ error: "Forbidden" }, 403);
+    if (!counter || (counter as any).deletedAt) return c.json({ error: "Counter not found", code: "NOT_FOUND" }, 404);
+    if (user.role !== "SUPER_ADMIN" && (counter as any).shopId !== user.shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     const body = await c.req.json();
     const data: Record<string, unknown> = {};
     if (body.name !== undefined) {
       const n = String(body.name).trim();
-      if (!n) return c.json({ error: "Name required" }, 400);
+      if (!n) return c.json({ error: "Name required", code: "VALIDATION" }, 400);
       // uniqueness check
       const dup = await prisma.counter.findFirst({ where: { shopId: (counter as any).shopId, name: n, deletedAt: null, id: { not: id } } as any });
-      if (dup) return c.json({ error: "Counter name already exists" }, 409);
+      if (dup) return c.json({ error: "Counter name already exists", code: "CONFLICT" }, 409);
       data.name = n;
     }
     if (body.isActive !== undefined) data.isActive = Boolean(body.isActive);
-    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields" }, 400);
+    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields", code: "VALIDATION" }, 400);
 
     const updated = await prisma.counter.update({ where: { id }, data });
     return c.json({ counter: updated });
@@ -124,8 +124,8 @@ counters.delete("/:id", requireRole("SUPER_ADMIN", "SHOP_OWNER") as any, async (
   const id = c.req.param("id");
   try {
     const counter = await prisma.counter.findUnique({ where: { id } });
-    if (!counter || (counter as any).deletedAt) return c.json({ error: "Not found or already deleted" }, 404);
-    if (user.role !== "SUPER_ADMIN" && (counter as any).shopId !== user.shopId) return c.json({ error: "Forbidden" }, 403);
+    if (!counter || (counter as any).deletedAt) return c.json({ error: "Not found or already deleted", code: "NOT_FOUND" }, 404);
+    if (user.role !== "SUPER_ADMIN" && (counter as any).shopId !== user.shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     const { unassignCount, updated } = await prisma.$transaction(async (tx) => {
       const unassign = await tx.user.updateMany({ where: { counterId: id, deletedAt: null }, data: { counterId: null } });
       const upd = await tx.counter.updateMany({ where: { id, deletedAt: null }, data: { deletedAt: new Date(), isActive: false } });
@@ -147,9 +147,9 @@ counters.post("/:id/restore", requireRole("SUPER_ADMIN", "SHOP_OWNER") as any, a
   const id = c.req.param("id");
   try {
     const counter = await prisma.counter.findUnique({ where: { id } });
-    if (!counter) return c.json({ error: "Not found" }, 404);
+    if (!counter) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (!(counter as any).deletedAt) return c.json({ counter, message: "Already active" });
-    if (user.role !== "SUPER_ADMIN" && (counter as any).shopId !== user.shopId) return c.json({ error: "Forbidden" }, 403);
+    if (user.role !== "SUPER_ADMIN" && (counter as any).shopId !== user.shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     const updated = await prisma.counter.update({ where: { id }, data: { deletedAt: null, isActive: true } });
     return c.json({ counter: updated });
   } catch (e) {

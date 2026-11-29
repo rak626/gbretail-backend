@@ -4,7 +4,7 @@ import { logger } from "hono/logger";
 import { secureHeaders } from "hono/secure-headers";
 import { bodyLimit } from "hono/body-limit";
 import { config, validateCorsOrigins, assertProductionSecrets } from "./config.js";
-import { toAppError } from "./lib/errors.js";
+import { defaultCodeForStatus, toAppError } from "./lib/errors.js";
 
 import health from "./routes/health.js";
 import stats from "./routes/stats.js";
@@ -150,13 +150,13 @@ export function createApp() {
   app.route("/api/shop-products", shopProducts);
 
   // 404
-  app.notFound((c) => c.json({ error: "Not Found", path: c.req.path }, 404));
+  app.notFound((c) => c.json({ error: "Not Found", code: "NOT_FOUND", path: c.req.path }, 404));
 
   // Central error handler — sanitizes internal messages
   app.onError((err, c) => {
     console.error("[Hono Error]", err);
     const appErr = toAppError(err);
-    return c.json({ error: appErr.message, code: appErr.code }, appErr.status as 500);
+    return c.json({ error: appErr.message, code: appErr.code ?? defaultCodeForStatus(appErr.status) }, appErr.status as 500);
   });
 
   return app;

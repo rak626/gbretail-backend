@@ -32,7 +32,7 @@ customers.get("/", async (c) => {
   const sortBy = allowedSort.has(sortByRaw) ? sortByRaw : "createdAt";
   const sortOrder = sortOrderRaw === "asc" ? "asc" as const : "desc" as const;
   const { user, shopId } = getShopScope(c);
-  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
   const shopFilter: Record<string, unknown> = shopId ? { shopId } : {};
 
   try {
@@ -124,7 +124,7 @@ customers.get("/", async (c) => {
 // GET /api/customers/stats  (must be before /:id)
 customers.get("/stats", async (c) => {
   const { user, shopId } = getShopScope(c);
-  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
   const shopFilter: Record<string, unknown> = shopId ? { shopId } : {};
   try {
     const now = new Date();
@@ -157,7 +157,7 @@ customers.get("/:id", async (c) => {
   const ordersLimit = Math.min(parseInt(c.req.query("ordersLimit") ?? c.req.query("limit") ?? "10", 10) || 10, 50);
   const ledgerFilter = (c.req.query("ledgerFilter") ?? c.req.query("filter") ?? "all").toLowerCase();
   const { user: detailUser, shopId: detailShopId } = getShopScope(c);
-  if (!detailShopId && detailUser.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+  if (!detailShopId && detailUser.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
 
   try {
     const customer = await prisma.customer.findUnique({
@@ -172,11 +172,11 @@ customers.get("/:id", async (c) => {
         },
       },
     });
-    if (!customer) return c.json({ error: "Not found" }, 404);
+    if (!customer) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (detailShopId && (customer as any).shopId !== detailShopId && detailUser.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — customer belongs to another shop" }, 403);
+      return c.json({ error: "Forbidden — customer belongs to another shop", code: "FORBIDDEN" }, 403);
     }
-    if (!includeDeleted && (customer as any).deletedAt) return c.json({ error: "Customer has been deleted", deleted: true }, 410);
+    if (!includeDeleted && (customer as any).deletedAt) return c.json({ error: "Customer has been deleted", code: "NOT_FOUND", deleted: true }, 410);
 
     const totalOrdersCount = await prisma.order.count({ where: { customerId: id } });
     const ledgerAgg = await prisma.ledgerEntry.aggregate({
@@ -280,10 +280,10 @@ customers.post("/", async (c) => {
       null;
     if (authUser?.role !== "SUPER_ADMIN") shopId = authUser?.shopId || null;
     if (!shopId) {
-      return c.json({ error: authUser?.role === "SUPER_ADMIN" ? "shopId required for SUPER_ADMIN" : "Shop not assigned" }, authUser?.role === "SUPER_ADMIN" ? 400 : 403);
+      return c.json({ error: authUser?.role === "SUPER_ADMIN" ? "shopId required for SUPER_ADMIN" : "Shop not assigned", code: authUser?.role === "SUPER_ADMIN" ? "SHOP_REQUIRED" : "NO_SHOP" }, authUser?.role === "SUPER_ADMIN" ? 400 : 403);
     }
     const shop = await prisma.shop.findUnique({ where: { id: shopId } });
-    if (!shop || (shop as any).deletedAt || !(shop as any).isActive) return c.json({ error: "Shop not found or inactive" }, 404);
+    if (!shop || (shop as any).deletedAt || !(shop as any).isActive) return c.json({ error: "Shop not found or inactive", code: "NOT_FOUND" }, 404);
     const { name, phone, balance, email, address, notes, creditLimit } = body;
     const trimmedName = String(name ?? "").trim();
     const trimmedPhone = normalizePhone(phone);
@@ -292,16 +292,16 @@ customers.post("/", async (c) => {
     const trimmedNotes = notes ? String(notes).trim().slice(0, 1000) : null;
     const parsedCreditLimit = creditLimit != null && String(creditLimit).trim() !== "" ? parseMoney(creditLimit) : null;
 
-    if (!trimmedName) return c.json({ error: "Customer name is required" }, 400);
-    if (trimmedName.length > 80) return c.json({ error: "Name too long (max 80)" }, 400);
+    if (!trimmedName) return c.json({ error: "Customer name is required", code: "VALIDATION" }, 400);
+    if (trimmedName.length > 80) return c.json({ error: "Name too long (max 80)", code: "VALIDATION" }, 400);
     if (trimmedPhone && !/^\d{10}$/.test(trimmedPhone)) {
-      return c.json({ error: "Invalid phone — must be 10 digits" }, 400);
+      return c.json({ error: "Invalid phone — must be 10 digits", code: "VALIDATION" }, 400);
     }
     if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      return c.json({ error: "Invalid email" }, 400);
+      return c.json({ error: "Invalid email", code: "VALIDATION" }, 400);
     }
     if (parsedCreditLimit != null && (isNaN(parsedCreditLimit) || parsedCreditLimit < 0 || parsedCreditLimit > 1000000)) {
-      return c.json({ error: "Invalid creditLimit (0 - 1000000)" }, 400);
+      return c.json({ error: "Invalid creditLimit (0 - 1000000)", code: "VALIDATION" }, 400);
     }
 
     if (trimmedPhone) {
@@ -344,14 +344,14 @@ customers.patch("/:id", async (c) => {
   try {
     const body = await c.req.json();
     const pre = await prisma.customer.findUnique({ where: { id } });
-    if (!pre) return c.json({ error: "Not found" }, 404);
+    if (!pre) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (patchShopId && (pre as any).shopId !== patchShopId && patchUser?.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — customer belongs to another shop" }, 403);
+      return c.json({ error: "Forbidden — customer belongs to another shop", code: "FORBIDDEN" }, 403);
     }
     // restore action via body
     if (body.action === "restore" || body.restore === true) {
       const exists = pre;
-      if (!exists) return c.json({ error: "Not found" }, 404);
+      if (!exists) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
       if (!(exists as any).deletedAt) return c.json({ customer: exists, message: "Already active" });
       if ((exists as any).phone) {
         const clash = await prisma.customer.findFirst({
@@ -368,13 +368,13 @@ customers.patch("/:id", async (c) => {
     const allowed: Record<string, unknown> = {};
     if (body.name !== undefined) {
       const n = String(body.name).trim();
-      if (!n) return c.json({ error: "Name cannot be empty" }, 400);
-      if (n.length > 80) return c.json({ error: "Name too long" }, 400);
+      if (!n) return c.json({ error: "Name cannot be empty", code: "VALIDATION" }, 400);
+      if (n.length > 80) return c.json({ error: "Name too long", code: "VALIDATION" }, 400);
       allowed.name = n;
     }
     if (body.phone !== undefined) {
       const raw = normalizePhone(body.phone);
-      if (raw && !/^\d{10}$/.test(raw)) return c.json({ error: "Invalid phone" }, 400);
+      if (raw && !/^\d{10}$/.test(raw)) return c.json({ error: "Invalid phone", code: "VALIDATION" }, 400);
       if (raw) {
         const dup = await prisma.customer.findFirst({ where: { shopId: (pre as any).shopId, phone: raw, deletedAt: null } });
         if (dup && dup.id !== id) return c.json({ error: "Phone already used by another customer", code: "PHONE_TAKEN", customer: dup }, 409);
@@ -383,7 +383,7 @@ customers.patch("/:id", async (c) => {
     }
     if (body.email !== undefined) {
       const e = normalizeEmail(body.email);
-      if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return c.json({ error: "Invalid email" }, 400);
+      if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return c.json({ error: "Invalid email", code: "VALIDATION" }, 400);
       allowed.email = e;
     }
     if (body.address !== undefined) {
@@ -398,7 +398,7 @@ customers.patch("/:id", async (c) => {
       if (body.creditLimit == null || String(body.creditLimit).trim() === "") allowed.creditLimit = null;
       else {
         const v = parseMoney(body.creditLimit);
-        if (isNaN(v) || v < 0 || v > 1000000) return c.json({ error: "Invalid creditLimit (max 2 decimals)" }, 400);
+        if (isNaN(v) || v < 0 || v > 1000000) return c.json({ error: "Invalid creditLimit (max 2 decimals)", code: "VALIDATION" }, 400);
         allowed.creditLimit = v;
       }
     }
@@ -409,10 +409,10 @@ customers.patch("/:id", async (c) => {
       return c.json({ error: `Cannot update ${blockedHit.join(", ")} directly`, code: "IMMUTABLE_FIELD" }, 400);
     }
 
-    if (Object.keys(allowed).length === 0) return c.json({ error: "No valid fields to update" }, 400);
+    if (Object.keys(allowed).length === 0) return c.json({ error: "No valid fields to update", code: "VALIDATION" }, 400);
 
     const existing = pre;
-    if ((existing as any).deletedAt) return c.json({ error: "Customer is deleted — restore first" }, 410);
+    if ((existing as any).deletedAt) return c.json({ error: "Customer is deleted — restore first", code: "NOT_FOUND" }, 410);
 
     const customer = await prisma.customer.update({ where: { id }, data: allowed });
     return c.json({ customer });
@@ -429,11 +429,11 @@ customers.delete("/:id", async (c) => {
   const delShopId = ((c as any).get("shopId") as string | null) || delUser?.shopId || null;
   try {
     const existing = await prisma.customer.findUnique({ where: { id } });
-    if (!existing) return c.json({ error: "Not found" }, 404);
+    if (!existing) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (delShopId && (existing as any).shopId !== delShopId && delUser?.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — customer belongs to another shop" }, 403);
+      return c.json({ error: "Forbidden — customer belongs to another shop", code: "FORBIDDEN" }, 403);
     }
-    if ((existing as { deletedAt?: Date | null }).deletedAt) return c.json({ error: "Already deleted", customer: existing }, 409);
+    if ((existing as { deletedAt?: Date | null }).deletedAt) return c.json({ error: "Already deleted", code: "CONFLICT", customer: existing }, 409);
     const customer = await prisma.customer.update({ where: { id }, data: { deletedAt: new Date() } });
     return c.json({ customer, softDeleted: true });
   } catch (e) {
@@ -449,9 +449,9 @@ customers.post("/:id/restore", async (c) => {
   const resShopId = ((c as any).get("shopId") as string | null) || resUser?.shopId || null;
   try {
     const existing = await prisma.customer.findUnique({ where: { id } });
-    if (!existing) return c.json({ error: "Not found" }, 404);
+    if (!existing) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (resShopId && (existing as any).shopId !== resShopId && resUser?.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — customer belongs to another shop" }, 403);
+      return c.json({ error: "Forbidden — customer belongs to another shop", code: "FORBIDDEN" }, 403);
     }
     if (!(existing as { deletedAt?: Date | null }).deletedAt) return c.json({ customer: existing, message: "Already active" });
     if ((existing as any).phone) {

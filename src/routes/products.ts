@@ -109,7 +109,7 @@ products.get("/", async (c) => {
         if (ids.length === 0) return c.json({ products: [], total: 0, page, limit, source: "db" });
         (where as Record<string, unknown>).id = { in: ids };
       } catch {
-        return c.json({ error: "Failed to load products" }, 500);
+        return c.json({ error: "Failed to load products", code: "INTERNAL_ERROR" }, 500);
       }
     }
 
@@ -151,7 +151,7 @@ products.get("/", async (c) => {
   } catch (e) {
     // No hardcoded fallback: catalog is shop data and must come from the DB.
     // A failure here is honest (offline clients use their cached catalog).
-    return c.json({ error: "Failed to load products" }, 500);
+    return c.json({ error: "Failed to load products", code: "INTERNAL_ERROR" }, 500);
   }
 });
 
@@ -199,7 +199,7 @@ products.get("/meta", async (c) => {
       expired: (expiryAgg as any).expired ?? 0,
     });
   } catch (e) {
-    return c.json({ error: "Failed to load product stats", total: 0, low: 0, out: 0, stockValueCost: 0, stockValueSell: 0, categories: [], expiringSoon: 0, expired: 0 }, 500);
+    return c.json({ error: "Failed to load product stats", code: "INTERNAL_ERROR", total: 0, low: 0, out: 0, stockValueCost: 0, stockValueSell: 0, categories: [], expiringSoon: 0, expired: 0 }, 500);
   }
 });
 
@@ -210,11 +210,11 @@ products.get("/:id", async (c) => {
   const { shopId } = getShopScope(c);
   try {
     const product = await prisma.product.findUnique({ where: { id } });
-    if (!product || (product as any).deletedAt) return c.json({ error: "Not found" }, 404);
+    if (!product || (product as any).deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (shopId && (product as any).shopId && (product as any).shopId !== shopId && user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — product belongs to another shop" }, 403);
+      return c.json({ error: "Forbidden — product belongs to another shop", code: "FORBIDDEN" }, 403);
     }
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
     return c.json({ product: (await stripCostForStaff(c, [product as any]))[0] });
   } catch (e) {
     const { toAppError: toAppErrGet } = await import("../lib/errors.js");
@@ -226,36 +226,36 @@ products.get("/:id", async (c) => {
 // POST /api/products
 products.post("/", async (c) => {
   try {
-    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner" }, 403);
+    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner", code: "FORBIDDEN" }, 403);
     const user = (c as any).get("user" as any) as any;
     const body = await c.req.json();
     let shopId: string | null = ((c as any).get("shopId" as any) as string | null) || user?.shopId || null;
     if (user.role === "SUPER_ADMIN" && (body as any).shopId) shopId = String((body as any).shopId);
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
-    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN" }, 400);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN", code: "SHOP_REQUIRED" }, 400);
 
     const { id, name, is_loose, rate_per_kg, barcode, price, costPrice, unit, category, preset_weights, preset_prices, stockQuantity, lowStockThreshold, isOnline, onlinePrice, imageUrl } = body as any;
 
     if (!name || !category) {
-      return c.json({ error: "name and category required" }, 400);
+      return c.json({ error: "name and category required", code: "VALIDATION" }, 400);
     }
     if (costPrice == null || isNaN(Number(costPrice)) || Number(costPrice) < 0) {
-      return c.json({ error: "costPrice (buying price) is required and must be >=0" }, 400);
+      return c.json({ error: "costPrice (buying price) is required and must be >=0", code: "VALIDATION" }, 400);
     }
     const costRounded = parseMoney(costPrice);
-    if (isNaN(costRounded) || costRounded > MAX_MONEY) return c.json({ error: "Invalid costPrice (max 2 decimals)" }, 400);
+    if (isNaN(costRounded) || costRounded > MAX_MONEY) return c.json({ error: "Invalid costPrice (max 2 decimals)", code: "VALIDATION" }, 400);
     if (is_loose) {
       if (rate_per_kg == null || isNaN(Number(rate_per_kg)) || Number(rate_per_kg) <= 0) {
-        return c.json({ error: "rate_per_kg required for loose" }, 400);
+        return c.json({ error: "rate_per_kg required for loose", code: "VALIDATION" }, 400);
       }
       const r = parseMoney(rate_per_kg);
-      if (isNaN(r) || r <= 0 || r > MAX_MONEY) return c.json({ error: "Invalid rate_per_kg (max 2 decimals)" }, 400);
+      if (isNaN(r) || r <= 0 || r > MAX_MONEY) return c.json({ error: "Invalid rate_per_kg (max 2 decimals)", code: "VALIDATION" }, 400);
     } else {
       if (price == null || isNaN(Number(price)) || Number(price) < 0) {
-        return c.json({ error: "price required for packaged" }, 400);
+        return c.json({ error: "price required for packaged", code: "VALIDATION" }, 400);
       }
       const p = parseMoney(price);
-      if (isNaN(p) || p > MAX_MONEY) return c.json({ error: "Invalid price (max 2 decimals)" }, 400);
+      if (isNaN(p) || p > MAX_MONEY) return c.json({ error: "Invalid price (max 2 decimals)", code: "VALIDATION" }, 400);
     }
 
     if (barcode) {
@@ -263,12 +263,12 @@ products.post("/", async (c) => {
       // per-shop barcode uniqueness (allow same barcode across shops)
       const existing = await prisma.product.findFirst({ where: { barcode: trimmed, shopId: shopId!, deletedAt: null } as any });
       if (existing && (existing as any).id !== id) {
-        return c.json({ error: "Barcode already exists in this shop" }, 409);
+        return c.json({ error: "Barcode already exists in this shop", code: "BARCODE_TAKEN" }, 409);
       }
       // also global uniqueness fallback for old data where shopId null — check global
       if (!shopId) {
         const global = await prisma.product.findUnique({ where: { barcode: trimmed } } as any);
-        if (global && (global as any).id !== id) return c.json({ error: "Barcode already exists" }, 409);
+        if (global && (global as any).id !== id) return c.json({ error: "Barcode already exists", code: "BARCODE_TAKEN" }, 409);
       }
     }
 
@@ -293,21 +293,21 @@ products.post("/", async (c) => {
     };
 
     // validate stockQuantity
-    if ((data.stockQuantity as number) < 0) return c.json({ error: "stockQuantity cannot be negative" }, 400);
-    if (isNaN(data.lowStockThreshold as number) || (data.lowStockThreshold as number) < 0) return c.json({ error: "lowStockThreshold must be >= 0" }, 400);
-    if (data.preset_weights && (data.preset_weights as number[]).some((n) => n <= 0)) return c.json({ error: "preset_weights must be positive" }, 400);
+    if ((data.stockQuantity as number) < 0) return c.json({ error: "stockQuantity cannot be negative", code: "VALIDATION" }, 400);
+    if (isNaN(data.lowStockThreshold as number) || (data.lowStockThreshold as number) < 0) return c.json({ error: "lowStockThreshold must be >= 0", code: "VALIDATION" }, 400);
+    if (data.preset_weights && (data.preset_weights as number[]).some((n) => n <= 0)) return c.json({ error: "preset_weights must be positive", code: "VALIDATION" }, 400);
     if (data.onlinePrice != null) {
       const op = data.onlinePrice as number;
-      if (isNaN(op) || op < 0 || op > MAX_MONEY) return c.json({ error: "Invalid onlinePrice (max 2 decimals)" }, 400);
+      if (isNaN(op) || op < 0 || op > MAX_MONEY) return c.json({ error: "Invalid onlinePrice (max 2 decimals)", code: "VALIDATION" }, 400);
     }
-    if (data.imageUrl && !/^https?:\/\/.{4,490}$/.test(String(data.imageUrl))) return c.json({ error: "Invalid imageUrl (http(s) URL)" }, 400);
+    if (data.imageUrl && !/^https?:\/\/.{4,490}$/.test(String(data.imageUrl))) return c.json({ error: "Invalid imageUrl (http(s) URL)", code: "VALIDATION" }, 400);
 
     let product;
     if (id) {
       // check existing belongs to same shop
       const existing = await prisma.product.findUnique({ where: { id } });
       if (existing && (existing as any).shopId && (existing as any).shopId !== shopId && user.role !== "SUPER_ADMIN") {
-        return c.json({ error: "Forbidden — cannot upsert product of another shop" }, 403);
+        return c.json({ error: "Forbidden — cannot upsert product of another shop", code: "FORBIDDEN" }, 403);
       }
       product = await prisma.product.upsert({
         where: { id },
@@ -331,19 +331,19 @@ products.post("/", async (c) => {
 // Validates all rows first (no partial writes); per-row errors returned with index.
 products.post("/batch", async (c) => {
   try {
-    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner" }, 403);
+    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner", code: "FORBIDDEN" }, 403);
     const user = (c as any).get("user" as any) as any;
     const body = await c.req.json();
     const { getShopScope: gss } = await import("../lib/shopScope.js");
     const { shopId: ctxShop } = gss(c);
     let shopId: string | null = ctxShop ?? user?.shopId ?? null;
     if (user.role === "SUPER_ADMIN" && (body as any).shopId) shopId = String((body as any).shopId);
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
-    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN" }, 400);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN", code: "SHOP_REQUIRED" }, 400);
 
     const items = (body as any).items;
-    if (!Array.isArray(items) || items.length === 0) return c.json({ error: "items[] required" }, 400);
-    if (items.length > 500) return c.json({ error: "Max 500 rows per batch" }, 400);
+    if (!Array.isArray(items) || items.length === 0) return c.json({ error: "items[] required", code: "VALIDATION" }, 400);
+    if (items.length > 500) return c.json({ error: "Max 500 rows per batch", code: "VALIDATION" }, 400);
 
     const { parseMoney: pm, MAX_MONEY: MM } = await import("../lib/money.js");
     const errors: Array<{ index: number; error: string }> = [];
@@ -393,12 +393,12 @@ products.post("/batch", async (c) => {
         imageUrl: img,
       });
     }
-    if (errors.length) return c.json({ error: "Batch validation failed", errors }, 400);
+    if (errors.length) return c.json({ error: "Batch validation failed", code: "VALIDATION", errors }, 400);
     // DB barcode clash check in one query
     if (seenBarcodes.size) {
       const existing = await prisma.product.findMany({ where: { shopId: shopId!, barcode: { in: [...seenBarcodes] }, deletedAt: null } as any, select: { barcode: true } });
       if (existing.length) {
-        return c.json({ error: "Barcode already exists in this shop", barcodes: existing.map((e: any) => e.barcode) }, 409);
+        return c.json({ error: "Barcode already exists in this shop", code: "BARCODE_TAKEN", barcodes: existing.map((e: any) => e.barcode) }, 409);
       }
     }
     const created = await prisma.$transaction(async (tx) => {
@@ -424,11 +424,11 @@ products.patch("/:id", async (c) => {
   const user = (c as any).get("user" as any) as any;
   const shopId = ((c as any).get("shopId" as any) as string | null) || user?.shopId || null;
   try {
-    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner" }, 403);
+    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner", code: "FORBIDDEN" }, 403);
     const existing = await prisma.product.findUnique({ where: { id } });
-    if (!existing || (existing as any).deletedAt) return c.json({ error: "Not found" }, 404);
+    if (!existing || (existing as any).deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (shopId && (existing as any).shopId && (existing as any).shopId !== shopId && user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden" }, 403);
+      return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     }
 
     const body = await c.req.json();
@@ -438,27 +438,27 @@ products.patch("/:id", async (c) => {
 
     if (allowed.costPrice != null) {
       const cp = parseMoney(allowed.costPrice);
-      if (isNaN(cp) || cp < 0 || cp > MAX_MONEY) return c.json({ error: "costPrice must be >=0 (max 2 decimals)" }, 400);
+      if (isNaN(cp) || cp < 0 || cp > MAX_MONEY) return c.json({ error: "costPrice must be >=0 (max 2 decimals)", code: "VALIDATION" }, 400);
       allowed.costPrice = cp;
     }
     if (allowed.price != null) {
       const p = parseMoney(allowed.price as number);
-      if (isNaN(p) || p < 0 || p > MAX_MONEY) return c.json({ error: "Invalid price (max 2 decimals)" }, 400);
+      if (isNaN(p) || p < 0 || p > MAX_MONEY) return c.json({ error: "Invalid price (max 2 decimals)", code: "VALIDATION" }, 400);
       allowed.price = p;
     }
     if (allowed.rate_per_kg != null) {
       const r = parseMoney(allowed.rate_per_kg as number);
-      if (isNaN(r) || r <= 0 || r > MAX_MONEY) return c.json({ error: "Invalid rate_per_kg (max 2 decimals)" }, 400);
+      if (isNaN(r) || r <= 0 || r > MAX_MONEY) return c.json({ error: "Invalid rate_per_kg (max 2 decimals)", code: "VALIDATION" }, 400);
       allowed.rate_per_kg = r;
     }
     if (allowed.stockQuantity != null) {
       const sq = Number(allowed.stockQuantity as number);
-      if (isNaN(sq) || sq < 0) return c.json({ error: "stockQuantity must be >=0" }, 400);
+      if (isNaN(sq) || sq < 0) return c.json({ error: "stockQuantity must be >=0", code: "VALIDATION" }, 400);
       allowed.stockQuantity = sq;
     }
     if (allowed.lowStockThreshold != null) {
       const lt = Number(allowed.lowStockThreshold as number);
-      if (isNaN(lt) || lt < 0) return c.json({ error: "lowStockThreshold must be >= 0" }, 400);
+      if (isNaN(lt) || lt < 0) return c.json({ error: "lowStockThreshold must be >= 0", code: "VALIDATION" }, 400);
       allowed.lowStockThreshold = lt;
     }
     if (allowed.name != null) allowed.name = String(allowed.name).trim();
@@ -468,7 +468,7 @@ products.patch("/:id", async (c) => {
       if (allowed.onlinePrice == null || String(allowed.onlinePrice).trim() === "") allowed.onlinePrice = null;
       else {
         const op = parseMoney(allowed.onlinePrice);
-        if (isNaN(op) || op < 0 || op > MAX_MONEY) return c.json({ error: "Invalid onlinePrice (max 2 decimals)" }, 400);
+        if (isNaN(op) || op < 0 || op > MAX_MONEY) return c.json({ error: "Invalid onlinePrice (max 2 decimals)", code: "VALIDATION" }, 400);
         allowed.onlinePrice = op;
       }
     }
@@ -476,7 +476,7 @@ products.patch("/:id", async (c) => {
       if (!allowed.imageUrl) allowed.imageUrl = null;
       else {
         const u = String(allowed.imageUrl).trim().slice(0, 500);
-        if (!/^https?:\/\/.{4,490}$/.test(u)) return c.json({ error: "Invalid imageUrl (http(s) URL)" }, 400);
+        if (!/^https?:\/\/.{4,490}$/.test(u)) return c.json({ error: "Invalid imageUrl (http(s) URL)", code: "VALIDATION" }, 400);
         allowed.imageUrl = u;
       }
     }
@@ -485,13 +485,13 @@ products.patch("/:id", async (c) => {
     if (allowed.preset_weights != null) allowed.preset_weights = Array.isArray(allowed.preset_weights) ? (allowed.preset_weights as unknown[]).map(Number).filter((n) => !isNaN(n)) : [];
     if (allowed.preset_prices != null) allowed.preset_prices = Array.isArray(allowed.preset_prices) ? (allowed.preset_prices as unknown[]).map((v) => parseMoney(v)).filter((n) => !isNaN(n)) : [];
 
-    if (Object.keys(allowed).length === 0) return c.json({ error: "No valid fields to update" }, 400);
+    if (Object.keys(allowed).length === 0) return c.json({ error: "No valid fields to update", code: "VALIDATION" }, 400);
 
     // Barcode uniqueness guard per shop
     if (allowed.barcode) {
       const trimmed = String(allowed.barcode);
       const dup = await prisma.product.findFirst({ where: { barcode: trimmed, shopId: (existing as any).shopId, deletedAt: null } as any });
-      if (dup && (dup as any).id !== id) return c.json({ error: "Barcode already exists in this shop" }, 409);
+      if (dup && (dup as any).id !== id) return c.json({ error: "Barcode already exists in this shop", code: "BARCODE_TAKEN" }, 409);
     }
 
     const product = await prisma.product.update({ where: { id }, data: allowed as any });
@@ -509,12 +509,12 @@ products.delete("/:id", async (c) => {
   const user = (c as any).get("user" as any) as any;
   const shopId = ((c as any).get("shopId" as any) as string | null) || user?.shopId || null;
   try {
-    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner" }, 403);
+    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner", code: "FORBIDDEN" }, 403);
     const existing = await prisma.product.findUnique({ where: { id } });
-    if (!existing) return c.json({ error: "Not found" }, 404);
-    if ((existing as any).deletedAt) return c.json({ error: "Already deleted" }, 409);
+    if (!existing) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
+    if ((existing as any).deletedAt) return c.json({ error: "Already deleted", code: "CONFLICT" }, 409);
     if (shopId && (existing as any).shopId && (existing as any).shopId !== shopId && user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden" }, 403);
+      return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     }
     // Check if product has orderItems (history) — still allow soft delete
     const product = await prisma.product.update({ where: { id }, data: { deletedAt: new Date() } as any });
@@ -532,12 +532,12 @@ products.post("/:id/restore", async (c) => {
   const user = (c as any).get("user" as any) as any;
   const shopId = ((c as any).get("shopId" as any) as string | null) || user?.shopId || null;
   try {
-    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner" }, 403);
+    if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner", code: "FORBIDDEN" }, 403);
     const existing = await prisma.product.findUnique({ where: { id } });
-    if (!existing) return c.json({ error: "Not found" }, 404);
+    if (!existing) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (!(existing as any).deletedAt) return c.json({ product: existing, message: "Already active" });
     if (shopId && (existing as any).shopId && (existing as any).shopId !== shopId && user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden" }, 403);
+      return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     }
     // Active-only uniqueness: refuse restore if another active product took the barcode
     if ((existing as any).barcode) {
@@ -569,7 +569,7 @@ products.get("/batches", async (c) => {
   const productId = c.req.query("productId");
   const activeOnly = c.req.query("activeOnly") !== "0";
   try {
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
     const where: Record<string, unknown> = {};
     if (shopId) where.shopId = shopId;
     if (productId) where.productId = productId;
@@ -589,12 +589,12 @@ products.get("/batches", async (c) => {
 
 // POST /api/products/batches — receive stock into a new batch
 products.post("/batches", async (c) => {
-  if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner" }, 403);
+  if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner", code: "FORBIDDEN" }, 403);
   const user = (c as any).get("user") as any;
   const { shopId } = getShopScope(c);
   try {
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
-    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN" }, 400);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN", code: "SHOP_REQUIRED" }, 400);
 
     const body = await c.req.json();
     const productId = String(body.productId ?? "");
@@ -602,8 +602,8 @@ products.post("/batches", async (c) => {
 
     // Verify product exists and belongs to shop
     const product = await prisma.product.findUnique({ where: { id: productId } });
-    if (!product || product.deletedAt) return c.json({ error: "Product not found" }, 404);
-    if (product.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden — product belongs to another shop" }, 403);
+    if (!product || product.deletedAt) return c.json({ error: "Product not found", code: "NOT_FOUND" }, 404);
+    if (product.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden — product belongs to another shop", code: "FORBIDDEN" }, 403);
 
     const expiry = parseExpiry(expiryDate);
 
@@ -642,20 +642,20 @@ products.post("/batches", async (c) => {
 
 // PATCH /api/products/batches/:id — update batch fields
 products.patch("/batches/:id", async (c) => {
-  if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner" }, 403);
+  if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner", code: "FORBIDDEN" }, 403);
   const user = (c as any).get("user") as any;
   const { shopId } = getShopScope(c);
   const id = c.req.param("id");
   try {
     const existing = await prisma.productBatch.findUnique({ where: { id } });
-    if (!existing || existing.deletedAt) return c.json({ error: "Batch not found" }, 404);
-    if (existing.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (!existing || existing.deletedAt) return c.json({ error: "Batch not found", code: "NOT_FOUND" }, 404);
+    if (existing.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     const body = await c.req.json();
     const data: Record<string, unknown> = {};
     if (body.batchNo !== undefined) {
       const bn = String(body.batchNo).trim();
-      if (!bn) return c.json({ error: "batchNo required" }, 400);
+      if (!bn) return c.json({ error: "batchNo required", code: "VALIDATION" }, 400);
       data.batchNo = bn;
     }
     if (body.expiryDate !== undefined) {
@@ -666,21 +666,21 @@ products.patch("/batches/:id", async (c) => {
       if (body.mrp == null || String(body.mrp).trim() === "") data.mrp = null;
       else {
         const v = parseMoney(body.mrp);
-        if (isNaN(v) || v < 0) return c.json({ error: "Invalid mrp" }, 400);
+        if (isNaN(v) || v < 0) return c.json({ error: "Invalid mrp", code: "VALIDATION" }, 400);
         data.mrp = v;
       }
     }
     if (body.costPrice !== undefined) {
       const cp = parseMoney(body.costPrice);
-      if (isNaN(cp) || cp < 0) return c.json({ error: "Invalid costPrice" }, 400);
+      if (isNaN(cp) || cp < 0) return c.json({ error: "Invalid costPrice", code: "VALIDATION" }, 400);
       data.costPrice = cp;
     }
     if (body.quantity !== undefined) {
       const q = Number(body.quantity);
-      if (isNaN(q) || q < 0) return c.json({ error: "quantity must be >=0" }, 400);
+      if (isNaN(q) || q < 0) return c.json({ error: "quantity must be >=0", code: "VALIDATION" }, 400);
       data.quantity = q;
     }
-    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields" }, 400);
+    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields", code: "VALIDATION" }, 400);
 
     const batch = await prisma.productBatch.update({ where: { id }, data });
     return c.json({ batch });
@@ -693,14 +693,14 @@ products.patch("/batches/:id", async (c) => {
 
 // DELETE /api/products/batches/:id — soft delete (only if no transfer items reference it)
 products.delete("/batches/:id", async (c) => {
-  if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner" }, 403);
+  if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner", code: "FORBIDDEN" }, 403);
   const user = (c as any).get("user") as any;
   const { shopId } = getShopScope(c);
   const id = c.req.param("id");
   try {
     const existing = await prisma.productBatch.findUnique({ where: { id } });
-    if (!existing || existing.deletedAt) return c.json({ error: "Batch not found" }, 404);
-    if (existing.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (!existing || existing.deletedAt) return c.json({ error: "Batch not found", code: "NOT_FOUND" }, 404);
+    if (existing.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     // Block if referenced by any stock transfer item
     const refs = await prisma.stockTransferItem.findFirst({ where: { batchId: id } });
@@ -717,15 +717,15 @@ products.delete("/batches/:id", async (c) => {
 
 // POST /api/products/batches/:id/restore
 products.post("/batches/:id/restore", async (c) => {
-  if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner" }, 403);
+  if (await staffInventoryDenied(c)) return c.json({ error: "Forbidden — inventory access not granted by owner", code: "FORBIDDEN" }, 403);
   const user = (c as any).get("user") as any;
   const { shopId } = getShopScope(c);
   const id = c.req.param("id");
   try {
     const existing = await prisma.productBatch.findUnique({ where: { id } });
-    if (!existing) return c.json({ error: "Not found" }, 404);
+    if (!existing) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (!existing.deletedAt) return c.json({ batch: existing, message: "Already active" });
-    if (existing.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (existing.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     const batch = await prisma.productBatch.update({ where: { id }, data: { deletedAt: null } });
     return c.json({ batch });
   } catch (e) {

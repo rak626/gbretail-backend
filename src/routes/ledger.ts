@@ -17,7 +17,7 @@ ledger.get("/due-today", async (c) => {
   const q = (c.req.query("q") ?? "").trim();
   const includeOverdue = c.req.query("includeOverdue") === "1" || c.req.query("overdue") === "1";
   const { user, shopId } = getShopScope(c);
-  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
 
   try {
     const todayStart = startOfDay(new Date());
@@ -83,7 +83,7 @@ ledger.get("/", async (c) => {
   const customerId = c.req.query("customerId") ?? "";
   const dueToday = c.req.query("due") === "today" || filter === "duetoday" || filter === "due_today" || filter === "due-today";
   const { user, shopId } = getShopScope(c);
-  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
 
   try {
     const where: Record<string, unknown> = { deletedAt: null };
@@ -191,11 +191,11 @@ ledger.post("/", async (c) => {
     let shopId: string | null = ctxShop ?? user?.shopId ?? null;
     // Only SUPER_ADMIN may target another shop via body.shopId — OWNER/STAFF pinned.
     if (user.role === "SUPER_ADMIN" && (body as any).shopId) shopId = String((body as any).shopId);
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
-    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required" }, 400);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required", code: "SHOP_REQUIRED" }, 400);
     if (shopId) {
       const shop = await prisma.shop.findUnique({ where: { id: shopId } });
-      if (!shop || (shop as any).deletedAt) return c.json({ error: "Shop not found" }, 404);
+      if (!shop || (shop as any).deletedAt) return c.json({ error: "Shop not found", code: "NOT_FOUND" }, 404);
     }
     // Counter: STAFF always re-resolved fresh (never trust JWT/body — prevents stale/forged attribution).
     // OWNER/SUPER: explicit body.counterId validated, else first active counter.
@@ -203,7 +203,7 @@ ledger.post("/", async (c) => {
     if (user.role === "STAFF") {
       const { resolveStaffCounter } = await import("../lib/staffCounter.js");
       const sc = await resolveStaffCounter(user.userId, shopId!);
-      if (!sc) return c.json({ error: "No counter assigned — contact owner" }, 403);
+      if (!sc) return c.json({ error: "No counter assigned — contact owner", code: "NO_COUNTER" }, 403);
       counterId = sc.id;
     } else {
       counterId = (body as any).counterId ? String((body as any).counterId) : null;
@@ -211,8 +211,8 @@ ledger.post("/", async (c) => {
     // validate counter belongs to shop if provided
     if (counterId) {
       const counter = await prisma.counter.findUnique({ where: { id: counterId } });
-      if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive" }, 404);
-      if ((counter as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Counter does not belong to shop" }, 403);
+      if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive", code: "NOT_FOUND" }, 404);
+      if ((counter as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Counter does not belong to shop", code: "FORBIDDEN" }, 403);
     } else {
       // auto-pick first counter if available
       const first = await prisma.counter.findFirst({ where: { shopId: shopId!, deletedAt: null, isActive: true } });
@@ -223,9 +223,9 @@ ledger.post("/", async (c) => {
 
     const parsedAmount = parseMoney(amount);
     if (!parsedAmount || isNaN(parsedAmount) || parsedAmount <= 0) {
-      return c.json({ error: "Valid amount required (>0, max 2 decimals)" }, 400);
+      return c.json({ error: "Valid amount required (>0, max 2 decimals)", code: "VALIDATION" }, 400);
     }
-    if (parsedAmount > 1000000) return c.json({ error: "Amount too large (max 10,00,000)" }, 400);
+    if (parsedAmount > 1000000) return c.json({ error: "Amount too large (max 10,00,000)", code: "VALIDATION" }, 400);
 
     const days = parseCreditDays(creditDays ?? customDays ?? (body as Record<string, unknown>).creditTerm ?? 30);
     const effectiveDays = normalizeCreditTerm(body as Record<string, unknown>, days);
@@ -237,15 +237,15 @@ ledger.post("/", async (c) => {
       const phone = normalizePhone(customerPhone);
 
       if (!name && !phone) {
-        return c.json({ error: "Customer name or phone required" }, 400);
+        return c.json({ error: "Customer name or phone required", code: "VALIDATION" }, 400);
       }
 
-      if (phone && !/^\d{10}$/.test(phone)) return c.json({ error: "Invalid phone — must be 10 digits" }, 400);
+      if (phone && !/^\d{10}$/.test(phone)) return c.json({ error: "Invalid phone — must be 10 digits", code: "VALIDATION" }, 400);
 
       if (phone) {
         const existing = await prisma.customer.findFirst({ where: { shopId: shopId!, phone } });
         if (existing) {
-          if ((existing as any).deletedAt) return c.json({ error: "Customer is deleted — restore first" }, 410);
+          if ((existing as any).deletedAt) return c.json({ error: "Customer is deleted — restore first", code: "NOT_FOUND" }, 410);
           resolvedCustomerId = existing.id;
         } else {
           const created = await prisma.customer.create({
@@ -270,17 +270,17 @@ ledger.post("/", async (c) => {
       }
     } else {
       const exists = await prisma.customer.findUnique({ where: { id: resolvedCustomerId } });
-      if (!exists || (exists as any).deletedAt) return c.json({ error: "Customer not found" }, 404);
+      if (!exists || (exists as any).deletedAt) return c.json({ error: "Customer not found", code: "NOT_FOUND" }, 404);
       if ((exists as any).shopId !== shopId && user.role !== "SUPER_ADMIN") {
-        return c.json({ error: "Customer belongs to another shop" }, 403);
+        return c.json({ error: "Customer belongs to another shop", code: "FORBIDDEN" }, 403);
       }
     }
 
     const orderRef = orderId ? String(orderId) : null;
     if (orderRef) {
       const o = await prisma.order.findUnique({ where: { id: orderRef } });
-      if (!o || (o as any).deletedAt) return c.json({ error: "Order not found for orderId" }, 404);
-      if (shopId && (o as any).shopId && (o as any).shopId !== shopId) return c.json({ error: "Order belongs to different shop" }, 403);
+      if (!o || (o as any).deletedAt) return c.json({ error: "Order not found for orderId", code: "NOT_FOUND" }, 404);
+      if (shopId && (o as any).shopId && (o as any).shopId !== shopId) return c.json({ error: "Order belongs to different shop", code: "FORBIDDEN" }, 403);
     }
 
     const dueDateNormalized = computeDueDate(effectiveDays);
@@ -392,8 +392,8 @@ ledger.get("/:id", async (c) => {
       where: { id },
       include: { customer: { select: { id: true, name: true, phone: true, balance: true } }, order: { select: { id: true, orderNumber: true, total: true } }, shop: { select: { id: true, name: true } }, counter: { select: { id: true, name: true } } },
     });
-    if (!entry || (entry as any).deletedAt) return c.json({ error: "Not found" }, 404);
-    if (shopId && (entry as any).shopId && (entry as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (!entry || (entry as any).deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
+    if (shopId && (entry as any).shopId && (entry as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     return c.json({ entry });
   } catch (e) {
     const appErr = toAppError(e);
@@ -410,8 +410,8 @@ ledger.patch("/:id", async (c) => {
     const action = (body.action ?? "settle").toLowerCase();
 
     const entry = await prisma.ledgerEntry.findUnique({ where: { id }, include: { customer: true } });
-    if (!entry || (entry as any).deletedAt) return c.json({ error: "Khata entry not found" }, 404);
-    if (shopId && (entry as any).shopId && (entry as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (!entry || (entry as any).deletedAt) return c.json({ error: "Khata entry not found", code: "NOT_FOUND" }, 404);
+    if (shopId && (entry as any).shopId && (entry as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     if (action === "settle" || action === "paid" || action === "collect") {
       if (entry.status === "settled") {
@@ -448,7 +448,7 @@ ledger.patch("/:id", async (c) => {
 
     if (action === "reopen" || action === "undo") {
       if (entry.status !== "settled") {
-        return c.json({ error: "Only settled entries can be reopened" }, 400);
+        return c.json({ error: "Only settled entries can be reopened", code: "BAD_STATUS" }, 400);
       }
       // Idempotent conditional transition: only settled -> pending increments balance once.
       const result = await prisma.$transaction(async (tx) => {
@@ -474,7 +474,7 @@ ledger.patch("/:id", async (c) => {
       return c.json({ entry: { ...(result as any).updated, customer: (result as any).finalCustomer } });
     }
 
-    return c.json({ error: "Unknown action. Use settle or reopen" }, 400);
+    return c.json({ error: "Unknown action. Use settle or reopen", code: "VALIDATION" }, 400);
   } catch (e) {
     const appErr = toAppError(e);
     return c.json({ error: appErr.message, code: appErr.code }, 500);
@@ -487,8 +487,8 @@ ledger.delete("/:id", async (c) => {
   const { user, shopId } = getShopScope(c);
   try {
     const entry = await prisma.ledgerEntry.findUnique({ where: { id } });
-    if (!entry || (entry as any).deletedAt) return c.json({ error: "Not found" }, 404);
-    if (shopId && (entry as any).shopId && (entry as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (!entry || (entry as any).deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
+    if (shopId && (entry as any).shopId && (entry as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     await prisma.$transaction(async (tx) => {
       const upd = await tx.ledgerEntry.updateMany({
         where: { id, deletedAt: null },
@@ -513,9 +513,9 @@ ledger.post("/:id/restore", async (c) => {
   const { user, shopId } = getShopScope(c);
   try {
     const entry = await prisma.ledgerEntry.findUnique({ where: { id } });
-    if (!entry) return c.json({ error: "Not found" }, 404);
+    if (!entry) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (!(entry as any).deletedAt) return c.json({ entry, message: "Already active" });
-    if (shopId && (entry as any).shopId && (entry as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (shopId && (entry as any).shopId && (entry as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     // restore also re-increment balance if pending — conditional so double-restore can't double-count
     await prisma.$transaction(async (tx) => {
       const upd = await tx.ledgerEntry.updateMany({ where: { id, deletedAt: { not: null } }, data: { deletedAt: null } });

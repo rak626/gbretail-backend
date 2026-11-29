@@ -38,9 +38,9 @@ users.get("/:id", async (c) => {
   const id = c.req.param("id");
   try {
     const target = await prisma.user.findUnique({ where: { id }, select: { id: true, shopId: true, email: true, name: true, role: true, canManageInventory: true, counterId: true, isActive: true, createdAt: true, deletedAt: true, shop: { select: { id: true, name: true } } } });
-    if (!target || (target as any).deletedAt) return c.json({ error: "User not found" }, 404);
-    if (user.role !== "SUPER_ADMIN" && (target as any).shopId !== user.shopId) return c.json({ error: "Forbidden" }, 403);
-    if (user.role === "STAFF" && user.userId !== id) return c.json({ error: "Forbidden" }, 403);
+    if (!target || (target as any).deletedAt) return c.json({ error: "User not found", code: "NOT_FOUND" }, 404);
+    if (user.role !== "SUPER_ADMIN" && (target as any).shopId !== user.shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+    if (user.role === "STAFF" && user.userId !== id) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     return c.json({ user: target });
   } catch (e) {
     const { toAppError } = await import("../lib/errors.js");
@@ -60,38 +60,38 @@ users.post("/", requireRole("SUPER_ADMIN", "SHOP_OWNER") as any, async (c) => {
     const role = String(body.role ?? "STAFF").toUpperCase(); // STAFF | SHOP_OWNER | SUPER_ADMIN (only super can create super)
     let shopId: string | null = body.shopId ? String(body.shopId) : null;
 
-    if (!email || !password || !name) return c.json({ error: "email, password, name required" }, 400);
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "Invalid email" }, 400);
-    if (password.length < 8) return c.json({ error: "Password must be >=8 chars" }, 400);
-    if (name.length > 80) return c.json({ error: "Name too long" }, 400);
+    if (!email || !password || !name) return c.json({ error: "email, password, name required", code: "VALIDATION" }, 400);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "Invalid email", code: "VALIDATION" }, 400);
+    if (password.length < 8) return c.json({ error: "Password must be >=8 chars", code: "VALIDATION" }, 400);
+    if (name.length > 80) return c.json({ error: "Name too long", code: "VALIDATION" }, 400);
 
     const allowedRoles = actor.role === "SUPER_ADMIN" ? ["SUPER_ADMIN", "SHOP_OWNER", "STAFF"] : ["STAFF"];
-    if (!allowedRoles.includes(role)) return c.json({ error: `Role not allowed. Allowed: ${allowedRoles.join(",")}` }, 403);
+    if (!allowedRoles.includes(role)) return c.json({ error: `Role not allowed. Allowed: ${allowedRoles.join(",")}`, code: "FORBIDDEN" }, 403);
     if (role === "SHOP_OWNER" || role === "STAFF") {
       if (actor.role === "SHOP_OWNER") {
         shopId = actor.shopId;
       }
-      if (!shopId) return c.json({ error: "shopId required for this role" }, 400);
+      if (!shopId) return c.json({ error: "shopId required for this role", code: "SHOP_REQUIRED" }, 400);
       const shop = await prisma.shop.findUnique({ where: { id: shopId } });
-      if (!shop || (shop as any).deletedAt || !(shop as any).isActive) return c.json({ error: "Shop not found or inactive" }, 404);
-      if (actor.role === "SHOP_OWNER" && actor.shopId !== shopId) return c.json({ error: "Forbidden — cannot create user for other shop" }, 403);
+      if (!shop || (shop as any).deletedAt || !(shop as any).isActive) return c.json({ error: "Shop not found or inactive", code: "NOT_FOUND" }, 404);
+      if (actor.role === "SHOP_OWNER" && actor.shopId !== shopId) return c.json({ error: "Forbidden — cannot create user for other shop", code: "FORBIDDEN" }, 403);
     } else if (role === "SUPER_ADMIN") {
       shopId = null; // super admin has no shop
     }
 
     const existing = await prisma.user.findFirst({ where: { email, deletedAt: null } });
-    if (existing) return c.json({ error: "Email already exists" }, 409);
+    if (existing) return c.json({ error: "Email already exists", code: "EMAIL_TAKEN" }, 409);
     const deletedDup = await prisma.user.findFirst({ where: { email } });
-    if (deletedDup) return c.json({ error: "Email belongs to deleted user — restore or use different email" }, 409);
+    if (deletedDup) return c.json({ error: "Email belongs to deleted user — restore or use different email", code: "EMAIL_TAKEN" }, 409);
 
     const passwordHash = await hashPassword(password);
     // Owner-only counter assignment at creation (STAFF of own shop).
     let counterId: string | null = null;
     if (role === "STAFF" && body.counterId) {
-      if (actor.role !== "SHOP_OWNER") return c.json({ error: "Only the shop owner can assign counters" }, 403);
+      if (actor.role !== "SHOP_OWNER") return c.json({ error: "Only the shop owner can assign counters", code: "FORBIDDEN" }, 403);
       const counter = await prisma.counter.findUnique({ where: { id: String(body.counterId) } });
-      if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive" }, 404);
-      if ((counter as any).shopId !== actor.shopId) return c.json({ error: "Counter does not belong to your shop" }, 403);
+      if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive", code: "NOT_FOUND" }, 404);
+      if ((counter as any).shopId !== actor.shopId) return c.json({ error: "Counter does not belong to your shop", code: "FORBIDDEN" }, 403);
       counterId = counter.id;
     }
     const created = await prisma.user.create({
@@ -122,33 +122,33 @@ users.patch("/:id", async (c) => {
   const id = c.req.param("id");
   try {
     const target = await prisma.user.findUnique({ where: { id } });
-    if (!target || (target as any).deletedAt) return c.json({ error: "User not found" }, 404);
+    if (!target || (target as any).deletedAt) return c.json({ error: "User not found", code: "NOT_FOUND" }, 404);
 
     // Permission: super can edit anyone, owner can edit staff in own shop, staff can edit self (name only)
     const isSelf = actor.userId === id;
-    if (actor.role === "STAFF" && !isSelf) return c.json({ error: "Forbidden" }, 403);
-    if (actor.role === "SHOP_OWNER" && (target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden" }, 403);
-    if (actor.role === "SHOP_OWNER" && (target as any).role === "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (actor.role === "STAFF" && !isSelf) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+    if (actor.role === "SHOP_OWNER" && (target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+    if (actor.role === "SHOP_OWNER" && (target as any).role === "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     const body = await c.req.json();
     const data: Record<string, unknown> = {};
 
     if (body.name !== undefined) {
       const n = String(body.name).trim();
-      if (!n) return c.json({ error: "Name required" }, 400);
+      if (!n) return c.json({ error: "Name required", code: "VALIDATION" }, 400);
       data.name = n;
     }
     if (body.email !== undefined) {
-      if (actor.role === "STAFF" && !isSelf) return c.json({ error: "Forbidden" }, 403);
+      if (actor.role === "STAFF" && !isSelf) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
       const e = String(body.email).trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return c.json({ error: "Invalid email" }, 400);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return c.json({ error: "Invalid email", code: "VALIDATION" }, 400);
       const dup = await prisma.user.findFirst({ where: { email: e, deletedAt: null } });
-      if (dup && dup.id !== id) return c.json({ error: "Email already exists" }, 409);
+      if (dup && dup.id !== id) return c.json({ error: "Email already exists", code: "EMAIL_TAKEN" }, 409);
       data.email = e;
     }
     if (body.password !== undefined) {
       const p = String(body.password);
-      if (p.length < 8) return c.json({ error: "Password must be >=8 chars" }, 400);
+      if (p.length < 8) return c.json({ error: "Password must be >=8 chars", code: "VALIDATION" }, 400);
       data.passwordHash = await hashPassword(p);
       // Password change revokes all existing sessions instantly.
       data.tokenVersion = { increment: 1 };
@@ -158,16 +158,16 @@ users.patch("/:id", async (c) => {
       // - STAFF: no permission at all.
       // - SHOP_OWNER: own-shop STAFF only (never self, never owners/supers).
       // - SUPER_ADMIN: SHOP_OWNER only (never staff, never self).
-      if (actor.userId === id) return c.json({ error: "Cannot change your own status" }, 403);
-      if (actor.role === "STAFF") return c.json({ error: "Forbidden" }, 403);
+      if (actor.userId === id) return c.json({ error: "Cannot change your own status", code: "FORBIDDEN" }, 403);
+      if (actor.role === "STAFF") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
       const targetRole = String((target as any).role ?? "").toUpperCase();
       if (actor.role === "SHOP_OWNER") {
         if (targetRole !== "STAFF" || (target as any).shopId !== actor.shopId) {
-          return c.json({ error: "Owners can only change status of own-shop staff" }, 403);
+          return c.json({ error: "Owners can only change status of own-shop staff", code: "FORBIDDEN" }, 403);
         }
       } else if (actor.role === "SUPER_ADMIN") {
         if (targetRole !== "SHOP_OWNER") {
-          return c.json({ error: "Super admin can only change status of shop owners" }, 403);
+          return c.json({ error: "Super admin can only change status of shop owners", code: "FORBIDDEN" }, 403);
         }
       }
       data.isActive = Boolean(body.isActive);
@@ -176,41 +176,41 @@ users.patch("/:id", async (c) => {
       data.tokenVersion = { increment: 1 };
     }
     if (body.role !== undefined) {
-      if (actor.role !== "SUPER_ADMIN") return c.json({ error: "Only SUPER_ADMIN can change role" }, 403);
+      if (actor.role !== "SUPER_ADMIN") return c.json({ error: "Only SUPER_ADMIN can change role", code: "FORBIDDEN" }, 403);
       const r = String(body.role).toUpperCase();
-      if (!["SUPER_ADMIN", "SHOP_OWNER", "STAFF"].includes(r)) return c.json({ error: "Invalid role" }, 400);
+      if (!["SUPER_ADMIN", "SHOP_OWNER", "STAFF"].includes(r)) return c.json({ error: "Invalid role", code: "VALIDATION" }, 400);
       data.role = r;
     }
     if (body.shopId !== undefined) {
-      if (actor.role !== "SUPER_ADMIN") return c.json({ error: "Only SUPER_ADMIN can change shop" }, 403);
+      if (actor.role !== "SUPER_ADMIN") return c.json({ error: "Only SUPER_ADMIN can change shop", code: "FORBIDDEN" }, 403);
       data.shopId = body.shopId ? String(body.shopId) : null;
     }
     if (body.canManageInventory !== undefined) {
       // Owner-only: only the SHOP_OWNER can grant/revoke inventory access for
       // own-shop STAFF. SUPER_ADMIN never touches shop stock permissions.
       // Only meaningful for STAFF (owners always have access).
-      if ((target as any).role !== "STAFF") return c.json({ error: "canManageInventory applies to STAFF only" }, 400);
-      if (actor.role !== "SHOP_OWNER") return c.json({ error: "Only the shop owner can change inventory access" }, 403);
-      if ((target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden" }, 403);
+      if ((target as any).role !== "STAFF") return c.json({ error: "canManageInventory applies to STAFF only", code: "VALIDATION" }, 400);
+      if (actor.role !== "SHOP_OWNER") return c.json({ error: "Only the shop owner can change inventory access", code: "FORBIDDEN" }, 403);
+      if ((target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
       data.canManageInventory = Boolean(body.canManageInventory);
     }
     if (body.counterId !== undefined) {
       // Owner-only counter assignment for own-shop STAFF. Null unassigns
       // (staff then falls back to the emptiest counter at next login).
-      if ((target as any).role !== "STAFF") return c.json({ error: "counterId applies to STAFF only" }, 400);
-      if (actor.role !== "SHOP_OWNER") return c.json({ error: "Only the shop owner can assign counters" }, 403);
-      if ((target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden" }, 403);
+      if ((target as any).role !== "STAFF") return c.json({ error: "counterId applies to STAFF only", code: "VALIDATION" }, 400);
+      if (actor.role !== "SHOP_OWNER") return c.json({ error: "Only the shop owner can assign counters", code: "FORBIDDEN" }, 403);
+      if ((target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
       if (body.counterId === null || body.counterId === "") {
         data.counterId = null;
       } else {
         const counter = await prisma.counter.findUnique({ where: { id: String(body.counterId) } });
-        if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive" }, 404);
-        if ((counter as any).shopId !== actor.shopId) return c.json({ error: "Counter does not belong to your shop" }, 403);
+        if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive", code: "NOT_FOUND" }, 404);
+        if ((counter as any).shopId !== actor.shopId) return c.json({ error: "Counter does not belong to your shop", code: "FORBIDDEN" }, 403);
         data.counterId = counter.id;
       }
     }
 
-    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields" }, 400);
+    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields", code: "VALIDATION" }, 400);
     const updated = await prisma.user.update({ where: { id }, data, select: { id: true, shopId: true, email: true, name: true, role: true, canManageInventory: true, counterId: true, isActive: true, createdAt: true } });
     if ((data as any).tokenVersion) {
       try {
@@ -233,9 +233,9 @@ users.delete("/:id", requireRole("SUPER_ADMIN", "SHOP_OWNER") as any, async (c) 
   const id = c.req.param("id");
   try {
     const target = await prisma.user.findUnique({ where: { id } });
-    if (!target || (target as any).deletedAt) return c.json({ error: "Not found or already deleted" }, 404);
-    if (actor.role === "SHOP_OWNER" && (target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden" }, 403);
-    if (target.id === actor.userId) return c.json({ error: "Cannot delete self" }, 400);
+    if (!target || (target as any).deletedAt) return c.json({ error: "Not found or already deleted", code: "NOT_FOUND" }, 404);
+    if (actor.role === "SHOP_OWNER" && (target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+    if (target.id === actor.userId) return c.json({ error: "Cannot delete self", code: "VALIDATION" }, 400);
     await prisma.$transaction(async (tx) => {
       await tx.user.update({ where: { id }, data: { deletedAt: new Date(), isActive: false, tokenVersion: { increment: 1 } } });
       await tx.session.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } });
@@ -254,9 +254,9 @@ users.post("/:id/restore", requireRole("SUPER_ADMIN", "SHOP_OWNER") as any, asyn
   const id = c.req.param("id");
   try {
     const target = await prisma.user.findUnique({ where: { id } });
-    if (!target) return c.json({ error: "Not found" }, 404);
+    if (!target) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (!(target as any).deletedAt) return c.json({ message: "Already active", user: target });
-    if (actor.role === "SHOP_OWNER" && (target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden" }, 403);
+    if (actor.role === "SHOP_OWNER" && (target as any).shopId !== actor.shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     const updated = await prisma.user.update({ where: { id }, data: { deletedAt: null, isActive: true }, select: { id: true, shopId: true, email: true, name: true, role: true, canManageInventory: true, counterId: true, isActive: true } });
     return c.json({ user: updated });
   } catch (e) {
@@ -273,13 +273,13 @@ users.post("/:id/revoke-sessions", async (c) => {
   const id = c.req.param("id");
   try {
     const target = await prisma.user.findUnique({ where: { id } });
-    if (!target || (target as any).deletedAt) return c.json({ error: "User not found" }, 404);
+    if (!target || (target as any).deletedAt) return c.json({ error: "User not found", code: "NOT_FOUND" }, 404);
     const isSelf = actor.userId === id;
     if (!isSelf) {
       if (actor.role === "SHOP_OWNER" && ((target as any).role !== "STAFF" || (target as any).shopId !== actor.shopId)) {
-        return c.json({ error: "Owners can only revoke own-shop staff sessions" }, 403);
+        return c.json({ error: "Owners can only revoke own-shop staff sessions", code: "FORBIDDEN" }, 403);
       }
-      if (actor.role !== "SUPER_ADMIN" && actor.role !== "SHOP_OWNER") return c.json({ error: "Forbidden" }, 403);
+      if (actor.role !== "SUPER_ADMIN" && actor.role !== "SHOP_OWNER") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     }
     const updated = await prisma.user.update({ where: { id }, data: { tokenVersion: { increment: 1 } }, select: { id: true, tokenVersion: true } });
     try {

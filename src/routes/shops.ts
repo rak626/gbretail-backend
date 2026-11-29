@@ -91,9 +91,9 @@ shops.get("/:id", async (c) => {
   const id = c.req.param("id");
   try {
     const shop = await prisma.shop.findUnique({ where: { id }, include: { counters: { where: { deletedAt: null } }, users: { where: { deletedAt: null }, select: { id: true, email: true, name: true, role: true, isActive: true } } } });
-    if (!shop || (shop as any).deletedAt) return c.json({ error: "Shop not found" }, 404);
+    if (!shop || (shop as any).deletedAt) return c.json({ error: "Shop not found", code: "NOT_FOUND" }, 404);
     // Non-super can only see own shop
-    if (user.role !== "SUPER_ADMIN" && user.shopId !== id) return c.json({ error: "Forbidden" }, 403);
+    if (user.role !== "SUPER_ADMIN" && user.shopId !== id) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     return c.json({ shop });
   } catch (e) {
     const { toAppError: toAppErr } = await import("../lib/errors.js");
@@ -109,10 +109,10 @@ shops.post("/", requireRole("SUPER_ADMIN") as any, async (c) => {
     const name = String(body.name ?? "").trim();
     const address = body.address ? String(body.address).trim().slice(0, 500) : null;
     const city = body.city ? String(body.city).trim().slice(0, 100) : null;
-    if (!name) return c.json({ error: "Shop name required" }, 400);
-    if (name.length > 100) return c.json({ error: "Name too long" }, 400);
+    if (!name) return c.json({ error: "Shop name required", code: "VALIDATION" }, 400);
+    if (name.length > 100) return c.json({ error: "Name too long", code: "VALIDATION" }, 400);
     const receipt = receiptFields(body);
-    if (typeof receipt === "string") return c.json({ error: receipt }, 400);
+    if (typeof receipt === "string") return c.json({ error: receipt, code: "VALIDATION" }, 400);
     const shop = await prisma.shop.create({ data: { name, address, city, code: await allocateShopCode(), ...receipt } });
     await prisma.shopOrderSeq.upsert({ where: { shopId: shop.id }, update: {}, create: { shopId: shop.id, lastNo: 0 } });
     return c.json({ shop }, 201);
@@ -127,15 +127,15 @@ shops.post("/", requireRole("SUPER_ADMIN") as any, async (c) => {
 shops.patch("/:id", async (c) => {
   const user = (c as any).get("user" as any) as any;
   const id = c.req.param("id");
-  if (user.role !== "SUPER_ADMIN" && user.shopId !== id) return c.json({ error: "Forbidden" }, 403);
-  if (user.role === "STAFF") return c.json({ error: "Forbidden — staff cannot edit shop" }, 403);
+  if (user.role !== "SUPER_ADMIN" && user.shopId !== id) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+  if (user.role === "STAFF") return c.json({ error: "Forbidden — staff cannot edit shop", code: "FORBIDDEN" }, 403);
   try {
     const body = await c.req.json();
-    if (body.code !== undefined) return c.json({ error: "Shop code is auto-assigned and cannot be changed" }, 400);
+    if (body.code !== undefined) return c.json({ error: "Shop code is auto-assigned and cannot be changed", code: "IMMUTABLE_FIELD" }, 400);
     const data: Record<string, unknown> = {};
     if (body.name !== undefined) {
       const n = String(body.name).trim();
-      if (!n) return c.json({ error: "Name required" }, 400);
+      if (!n) return c.json({ error: "Name required", code: "VALIDATION" }, 400);
       data.name = n;
     }
     if (body.address !== undefined) data.address = body.address ? String(body.address).trim().slice(0, 500) : null;
@@ -152,7 +152,7 @@ shops.patch("/:id", async (c) => {
       if (body.deliveryFee !== undefined) {
         const { parseMoney: pmFee } = await import("../lib/money.js");
         const fee = pmFee(body.deliveryFee);
-        if (isNaN(fee) || fee < 0) return c.json({ error: "Invalid deliveryFee" }, 400);
+        if (isNaN(fee) || fee < 0) return c.json({ error: "Invalid deliveryFee", code: "VALIDATION" }, 400);
         data.deliveryFee = fee;
       }
       if (body.freeDeliveryAbove !== undefined) {
@@ -160,14 +160,14 @@ shops.patch("/:id", async (c) => {
         else {
           const { parseMoney: pmFree } = await import("../lib/money.js");
           const v = pmFree(body.freeDeliveryAbove);
-          if (isNaN(v) || v < 0) return c.json({ error: "Invalid freeDeliveryAbove" }, 400);
+          if (isNaN(v) || v < 0) return c.json({ error: "Invalid freeDeliveryAbove", code: "VALIDATION" }, 400);
           data.freeDeliveryAbove = v;
         }
       }
       if (body.minOrderAmount !== undefined) {
         const { parseMoney: pmMin } = await import("../lib/money.js");
         const v = pmMin(body.minOrderAmount);
-        if (isNaN(v) || v < 0) return c.json({ error: "Invalid minOrderAmount" }, 400);
+        if (isNaN(v) || v < 0) return c.json({ error: "Invalid minOrderAmount", code: "VALIDATION" }, 400);
         data.minOrderAmount = v;
       }
       if (body.onlineNote !== undefined) data.onlineNote = body.onlineNote ? String(body.onlineNote).trim().slice(0, 500) : null;
@@ -175,7 +175,7 @@ shops.patch("/:id", async (c) => {
         if (body.avgPrepMinutes == null || String(body.avgPrepMinutes).trim() === "") data.avgPrepMinutes = null;
         else {
           const v = Number(body.avgPrepMinutes);
-          if (!Number.isInteger(v) || v < 0 || v > 1440) return c.json({ error: "Invalid avgPrepMinutes (0–1440)" }, 400);
+          if (!Number.isInteger(v) || v < 0 || v > 1440) return c.json({ error: "Invalid avgPrepMinutes (0–1440)", code: "VALIDATION" }, 400);
           data.avgPrepMinutes = v;
         }
       }
@@ -189,9 +189,9 @@ shops.patch("/:id", async (c) => {
       data.isActive = Boolean(body.isActive);
     }
     const receipt = receiptFields(body, true);
-    if (typeof receipt === "string") return c.json({ error: receipt }, 400);
+    if (typeof receipt === "string") return c.json({ error: receipt, code: "VALIDATION" }, 400);
     Object.assign(data, receipt);
-    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields" }, 400);
+    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields", code: "VALIDATION" }, 400);
     const shop = await prisma.shop.update({ where: { id }, data });
     return c.json({ shop });
   } catch (e) {
@@ -206,7 +206,7 @@ shops.delete("/:id", requireRole("SUPER_ADMIN") as any, async (c) => {
   const id = c.req.param("id");
   try {
     const existing = await prisma.shop.findUnique({ where: { id } });
-    if (!existing || (existing as any).deletedAt) return c.json({ error: "Not found or already deleted" }, 404);
+    if (!existing || (existing as any).deletedAt) return c.json({ error: "Not found or already deleted", code: "NOT_FOUND" }, 404);
     const shop = await prisma.shop.update({ where: { id }, data: { deletedAt: new Date(), isActive: false } });
     return c.json({ shop, softDeleted: true });
   } catch (e) {
@@ -221,7 +221,7 @@ shops.post("/:id/restore", requireRole("SUPER_ADMIN") as any, async (c) => {
   const id = c.req.param("id");
   try {
     const existing = await prisma.shop.findUnique({ where: { id } });
-    if (!existing) return c.json({ error: "Not found" }, 404);
+    if (!existing) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (!(existing as any).deletedAt) return c.json({ shop: existing, message: "Already active" });
     const shop = await prisma.shop.update({ where: { id }, data: { deletedAt: null, isActive: true } });
     return c.json({ shop });

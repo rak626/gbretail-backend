@@ -24,7 +24,7 @@ shopProducts.get("/", async (c) => {
   const page = isNaN(rawPage) ? 1 : Math.max(rawPage, 1);
 
   try {
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
 
     const where: Record<string, unknown> = { deletedAt: null };
     if (user.role !== "SUPER_ADMIN") {
@@ -87,7 +87,7 @@ shopProducts.patch("/:id", async (c) => {
   const id = c.req.param("id");
   try {
     const existing = await prisma.shopProduct.findUnique({ where: { id }, include: { masterProduct: true } });
-    if (!existing || existing.deletedAt) return c.json({ error: "Not found" }, 404);
+    if (!existing || existing.deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (user.role !== "SUPER_ADMIN" && existing.shopId !== shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     const body = await c.req.json();
@@ -100,23 +100,23 @@ shopProducts.patch("/:id", async (c) => {
       if (body.shopPrice == null || String(body.shopPrice).trim() === "") data.shopPrice = null;
       else {
         const p = parseMoney(body.shopPrice);
-        if (isNaN(p) || p < 0 || p > MAX_MONEY) return c.json({ error: "Invalid shopPrice" }, 400);
+        if (isNaN(p) || p < 0 || p > MAX_MONEY) return c.json({ error: "Invalid shopPrice", code: "VALIDATION" }, 400);
         data.shopPrice = p;
       }
     }
     if (body.costPrice != null) {
       const cp = parseMoney(body.costPrice);
-      if (isNaN(cp) || cp < 0 || cp > MAX_MONEY) return c.json({ error: "Invalid costPrice" }, 400);
+      if (isNaN(cp) || cp < 0 || cp > MAX_MONEY) return c.json({ error: "Invalid costPrice", code: "VALIDATION" }, 400);
       data.costPrice = cp;
     }
     if (body.stockQuantity != null) {
       const sq = Number(body.stockQuantity);
-      if (isNaN(sq) || sq < 0) return c.json({ error: "stockQuantity must be >=0" }, 400);
+      if (isNaN(sq) || sq < 0) return c.json({ error: "stockQuantity must be >=0", code: "VALIDATION" }, 400);
       data.stockQuantity = sq;
     }
     if (body.lowStockThreshold != null) {
       const lt = Number(body.lowStockThreshold);
-      if (isNaN(lt) || lt < 0) return c.json({ error: "lowStockThreshold must be >=0" }, 400);
+      if (isNaN(lt) || lt < 0) return c.json({ error: "lowStockThreshold must be >=0", code: "VALIDATION" }, 400);
       data.lowStockThreshold = lt;
     }
     if (body.shopBarcode != null) data.shopBarcode = body.shopBarcode ? String(body.shopBarcode).trim() : null;
@@ -124,12 +124,12 @@ shopProducts.patch("/:id", async (c) => {
       if (body.onlinePrice == null || String(body.onlinePrice).trim() === "") data.onlinePrice = null;
       else {
         const op = parseMoney(body.onlinePrice);
-        if (isNaN(op) || op < 0 || op > MAX_MONEY) return c.json({ error: "Invalid onlinePrice" }, 400);
+        if (isNaN(op) || op < 0 || op > MAX_MONEY) return c.json({ error: "Invalid onlinePrice", code: "VALIDATION" }, 400);
         data.onlinePrice = op;
       }
     }
 
-    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields" }, 400);
+    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields", code: "VALIDATION" }, 400);
 
     const product = await prisma.shopProduct.update({ where: { id }, data });
     return c.json({ shopProduct: product });
@@ -146,7 +146,7 @@ shopProducts.delete("/:id", async (c) => {
   const id = c.req.param("id");
   try {
     const existing = await prisma.shopProduct.findUnique({ where: { id } });
-    if (!existing || existing.deletedAt) return c.json({ error: "Not found" }, 404);
+    if (!existing || existing.deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (user.role !== "SUPER_ADMIN" && existing.shopId !== shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     // Block if there are order items referencing it
@@ -166,13 +166,13 @@ shopProducts.post("/", async (c) => {
   const user = (c as any).get("user") as any;
   const { shopId } = getShopScope(c);
   try {
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
-    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN" }, 400);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN", code: "SHOP_REQUIRED" }, 400);
 
     const body = await c.req.json();
     const { masterProductId, shopPrice, costPrice, stockQuantity, lowStockThreshold, shopBarcode, isOnline, onlinePrice } = body as Record<string, unknown>;
 
-    if (!masterProductId) return c.json({ error: "masterProductId required" }, 400);
+    if (!masterProductId) return c.json({ error: "masterProductId required", code: "VALIDATION" }, 400);
 
     const master = await prisma.masterProduct.findUnique({
       where: { id: String(masterProductId) },
@@ -186,24 +186,24 @@ shopProducts.post("/", async (c) => {
     let sp: number | null = null;
     if (shopPrice != null && String(shopPrice).trim() !== "") {
       sp = parseMoney(shopPrice);
-      if (isNaN(sp) || sp < 0 || sp > MAX_MONEY) return c.json({ error: "Invalid shopPrice" }, 400);
+      if (isNaN(sp) || sp < 0 || sp > MAX_MONEY) return c.json({ error: "Invalid shopPrice", code: "VALIDATION" }, 400);
     }
     let cp: number;
     if (costPrice != null) {
       cp = parseMoney(costPrice);
-      if (isNaN(cp) || cp < 0 || cp > MAX_MONEY) return c.json({ error: "Invalid costPrice" }, 400);
+      if (isNaN(cp) || cp < 0 || cp > MAX_MONEY) return c.json({ error: "Invalid costPrice", code: "VALIDATION" }, 400);
     } else {
       cp = Number(master.basePrice ?? 0);
     }
     let sq = 0;
     if (stockQuantity != null) {
       sq = Number(stockQuantity);
-      if (isNaN(sq) || sq < 0) return c.json({ error: "stockQuantity must be >=0" }, 400);
+      if (isNaN(sq) || sq < 0) return c.json({ error: "stockQuantity must be >=0", code: "VALIDATION" }, 400);
     }
     let lt = 10;
     if (lowStockThreshold != null) {
       lt = Number(lowStockThreshold);
-      if (isNaN(lt) || lt < 0) return c.json({ error: "lowStockThreshold must be >=0" }, 400);
+      if (isNaN(lt) || lt < 0) return c.json({ error: "lowStockThreshold must be >=0", code: "VALIDATION" }, 400);
     }
 
     const product = await prisma.shopProduct.create({

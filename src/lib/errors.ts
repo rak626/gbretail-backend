@@ -1,9 +1,29 @@
 // Central error handling — maps known errors to status codes and sanitizes leaks
 
+/** Stable fallback per status so no error response is ever emitted without a code. */
+const DEFAULT_CODES: Record<number, string> = {
+  400: "VALIDATION",
+  401: "UNAUTHORIZED",
+  403: "FORBIDDEN",
+  404: "NOT_FOUND",
+  409: "CONFLICT",
+  410: "NOT_FOUND", // deleted/removed record
+  413: "PAYLOAD_TOO_LARGE",
+  422: "VALIDATION",
+  429: "RATE_LIMITED",
+  500: "INTERNAL_ERROR",
+  503: "DB_NOT_CONFIGURED",
+};
+
+export function defaultCodeForStatus(status: number): string {
+  return DEFAULT_CODES[status] ?? "INTERNAL_ERROR";
+}
+
 export class AppError extends Error {
   constructor(public status: number, message: string, public code?: string) {
     super(message);
     this.name = "AppError";
+    this.code = code ?? defaultCodeForStatus(status);
   }
 }
 
@@ -19,12 +39,12 @@ export function toAppError(e: unknown): AppError {
   }
   // Don't leak raw Prisma internals
   const sanitized = msg.length > 500 ? "Internal Server Error" : msg;
-  return new AppError(500, sanitized);
+  return new AppError(500, sanitized, "INTERNAL_ERROR");
 }
 
 export function handleRouteError(c: { json: (data: unknown, status: number) => unknown }, e: unknown) {
   const appErr = toAppError(e);
-  return c.json({ error: appErr.message, code: appErr.code }, appErr.status as 400 | 401 | 403 | 404 | 409 | 500 | 503);
+  return c.json({ error: appErr.message, code: appErr.code ?? defaultCodeForStatus(appErr.status) }, appErr.status as 400 | 401 | 403 | 404 | 409 | 500 | 503);
 }
 
 export function isDbNotConfiguredError(msg: string): boolean {

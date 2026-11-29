@@ -28,7 +28,7 @@ transfers.get("/", async (c) => {
   const limit = isNaN(rawLimit) ? 50 : Math.min(Math.max(rawLimit, 1), 100);
 
   try {
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
 
     const where: Record<string, unknown> = { deletedAt: null };
     if (user.role !== "SUPER_ADMIN") {
@@ -72,28 +72,28 @@ transfers.post("/", async (c) => {
   const user = (c as any).get("user") as any;
   const { shopId } = getShopScope(c);
   try {
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
-    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN" }, 400);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN", code: "SHOP_REQUIRED" }, 400);
 
     const body = await c.req.json();
     const { fromShopId, toShopId, items } = body as Record<string, unknown>;
 
     const fromShop = String(fromShopId ?? "");
     const toShop = String(toShopId ?? "");
-    if (!fromShop || !toShop) return c.json({ error: "fromShopId and toShopId required" }, 400);
-    if (fromShop === toShop) return c.json({ error: "fromShopId and toShopId must differ" }, 400);
+    if (!fromShop || !toShop) return c.json({ error: "fromShopId and toShopId required", code: "VALIDATION" }, 400);
+    if (fromShop === toShop) return c.json({ error: "fromShopId and toShopId must differ", code: "VALIDATION" }, 400);
     // Non-super can only create transfers from their own shop
-    if (user.role !== "SUPER_ADMIN" && fromShop !== shopId) return c.json({ error: "Forbidden — can only transfer from your own shop" }, 403);
+    if (user.role !== "SUPER_ADMIN" && fromShop !== shopId) return c.json({ error: "Forbidden — can only transfer from your own shop", code: "FORBIDDEN" }, 403);
 
-    if (!Array.isArray(items) || items.length === 0) return c.json({ error: "items[] required" }, 400);
+    if (!Array.isArray(items) || items.length === 0) return c.json({ error: "items[] required", code: "VALIDATION" }, 400);
 
     // Verify both shops exist and are active
     const [fromS, toS] = await Promise.all([
       prisma.shop.findUnique({ where: { id: fromShop } }),
       prisma.shop.findUnique({ where: { id: toShop } }),
     ]);
-    if (!fromS || (fromS as any).deletedAt || !(fromS as any).isActive) return c.json({ error: "From shop not found or inactive" }, 404);
-    if (!toS || (toS as any).deletedAt || !(toS as any).isActive) return c.json({ error: "To shop not found or inactive" }, 404);
+    if (!fromS || (fromS as any).deletedAt || !(fromS as any).isActive) return c.json({ error: "From shop not found or inactive", code: "NOT_FOUND" }, 404);
+    if (!toS || (toS as any).deletedAt || !(toS as any).isActive) return c.json({ error: "To shop not found or inactive", code: "NOT_FOUND" }, 404);
 
     // Validate items and check source stock availability
     const preparedItems: Array<{ productId: string; batchId?: string | null; quantity: number; unitCost?: number | null }> = [];
@@ -102,21 +102,21 @@ transfers.post("/", async (c) => {
       const qty = Number(it.quantity);
       const bid = it.batchId ? String(it.batchId) : null;
       const unitCost = it.unitCost != null ? parseMoney(it.unitCost) : null;
-      if (!pid || isNaN(qty) || qty <= 0) return c.json({ error: `Invalid item: productId and quantity required` }, 400);
+      if (!pid || isNaN(qty) || qty <= 0) return c.json({ error: `Invalid item: productId and quantity required`, code: "VALIDATION" }, 400);
 
       const product = await prisma.product.findUnique({ where: { id: pid } });
       if (!product || (product as any).deletedAt || (product as any).shopId !== fromShop) {
-        return c.json({ error: `Product ${pid} not found in source shop` }, 404);
+        return c.json({ error: `Product ${pid} not found in source shop`, code: "NOT_FOUND" }, 404);
       }
 
       // If batch specified, verify it belongs to source shop and has stock
       if (bid) {
         const batch = await prisma.productBatch.findUnique({ where: { id: bid } });
         if (!batch || (batch as any).deletedAt || (batch as any).productId !== pid || (batch as any).shopId !== fromShop) {
-          return c.json({ error: `Batch ${bid} not valid for product ${pid} in source shop` }, 404);
+          return c.json({ error: `Batch ${bid} not valid for product ${pid} in source shop`, code: "NOT_FOUND" }, 404);
         }
         if (dec((batch as any).quantity) < qty) {
-          return c.json({ error: `Insufficient stock in batch ${bid} for product ${pid}` }, 409);
+          return c.json({ error: `Insufficient stock in batch ${bid} for product ${pid}`, code: "INSUFFICIENT_STOCK" }, 409);
         }
       }
 
@@ -161,12 +161,12 @@ transfers.patch("/:id/approve", async (c) => {
   const id = c.req.param("id");
   try {
     const existing = await prisma.stockTransfer.findUnique({ where: { id } });
-    if (!existing || (existing as any).deletedAt) return c.json({ error: "Transfer not found" }, 404);
+    if (!existing || (existing as any).deletedAt) return c.json({ error: "Transfer not found", code: "NOT_FOUND" }, 404);
     if ((existing as any).status !== "requested") return c.json({ error: "Only requested transfers can be approved", code: "BAD_STATUS" }, 409);
-    if (!(await transferAccessible(c, existing as any))) return c.json({ error: "Forbidden" }, 403);
+    if (!(await transferAccessible(c, existing as any))) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     // Only SUPER_ADMIN or toShop owner can approve
     if (user.role !== "SUPER_ADMIN" && (existing as any).toShopId !== shopId) {
-      return c.json({ error: "Forbidden — only destination shop or admin can approve" }, 403);
+      return c.json({ error: "Forbidden — only destination shop or admin can approve", code: "FORBIDDEN" }, 403);
     }
 
     const transfer = await prisma.stockTransfer.update({
@@ -188,11 +188,11 @@ transfers.patch("/:id/reject", async (c) => {
   const id = c.req.param("id");
   try {
     const existing = await prisma.stockTransfer.findUnique({ where: { id } });
-    if (!existing || (existing as any).deletedAt) return c.json({ error: "Transfer not found" }, 404);
+    if (!existing || (existing as any).deletedAt) return c.json({ error: "Transfer not found", code: "NOT_FOUND" }, 404);
     if ((existing as any).status !== "requested" && (existing as any).status !== "approved") {
       return c.json({ error: "Only requested or approved transfers can be rejected", code: "BAD_STATUS" }, 409);
     }
-    if (!(await transferAccessible(c, existing as any))) return c.json({ error: "Forbidden" }, 403);
+    if (!(await transferAccessible(c, existing as any))) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     const transfer = await prisma.stockTransfer.update({
       where: { id },
@@ -213,14 +213,14 @@ transfers.patch("/:id/receive", async (c) => {
   const id = c.req.param("id");
   try {
     const existing = await prisma.stockTransfer.findUnique({ where: { id }, include: { items: true } });
-    if (!existing || (existing as any).deletedAt) return c.json({ error: "Transfer not found" }, 404);
+    if (!existing || (existing as any).deletedAt) return c.json({ error: "Transfer not found", code: "NOT_FOUND" }, 404);
     if ((existing as any).status !== "approved" && (existing as any).status !== "in_transit") {
       return c.json({ error: "Only approved or in_transit transfers can be received", code: "BAD_STATUS" }, 409);
     }
-    if (!(await transferAccessible(c, existing as any))) return c.json({ error: "Forbidden" }, 403);
+    if (!(await transferAccessible(c, existing as any))) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     // Only toShop can receive
     if (user.role !== "SUPER_ADMIN" && (existing as any).toShopId !== shopId) {
-      return c.json({ error: "Forbidden — only destination shop can receive" }, 403);
+      return c.json({ error: "Forbidden — only destination shop can receive", code: "FORBIDDEN" }, 403);
     }
 
     await prisma.$transaction(async (tx) => {
@@ -311,9 +311,9 @@ transfers.patch("/:id/in_transit", async (c) => {
   const id = c.req.param("id");
   try {
     const existing = await prisma.stockTransfer.findUnique({ where: { id } });
-    if (!existing || (existing as any).deletedAt) return c.json({ error: "Transfer not found" }, 404);
+    if (!existing || (existing as any).deletedAt) return c.json({ error: "Transfer not found", code: "NOT_FOUND" }, 404);
     if ((existing as any).status !== "approved") return c.json({ error: "Only approved transfers can be marked in_transit", code: "BAD_STATUS" }, 409);
-    if (!(await transferAccessible(c, existing as any))) return c.json({ error: "Forbidden" }, 403);
+    if (!(await transferAccessible(c, existing as any))) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     const transfer = await prisma.stockTransfer.update({
       where: { id },

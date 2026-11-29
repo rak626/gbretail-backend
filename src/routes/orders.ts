@@ -43,8 +43,8 @@ async function getNextShopOrderNumber(tx: any, shopId: string | null) {
 orders.get("/next-number", async (c) => {
   const { user, shopId } = getShopScope(c);
   try {
-    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
-    if (!shopId) return c.json({ error: "shopId required for preview" }, 400);
+    if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+    if (!shopId) return c.json({ error: "shopId required for preview", code: "SHOP_REQUIRED" }, 400);
     const seqRow = await prisma.shopOrderSeq.findUnique({ where: { shopId } });
     const nextNo = ((seqRow as any)?.lastNo ?? 0) + 1;
     const { yyyy, mm, dd } = istDateParts();
@@ -87,7 +87,7 @@ orders.get("/", async (c) => {
   try {
     const where: Record<string, unknown> = { deletedAt: null };
     if (shopId) (where as any).shopId = shopId;
-    else if (user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+    else if (user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
     // super admin without shopId can see all, but filter by query shopId if provided
     if (customerId) where.customerId = customerId;
     if (paymentMethod && ["cash", "upi", "khata", "split"].includes(paymentMethod.toLowerCase())) {
@@ -171,9 +171,9 @@ orders.get("/:id", async (c) => {
       where: { OR: [{ id }, { orderNumber: id }] },
       include: { items: true, customer: true, shop: { select: { id: true, name: true } }, counter: { select: { id: true, name: true } }, user: { select: { id: true, name: true } } },
     });
-    if (!order || (order as any).deletedAt) return c.json({ error: "Order not found" }, 404);
+    if (!order || (order as any).deletedAt) return c.json({ error: "Order not found", code: "NOT_FOUND" }, 404);
     if (shopId && (order as any).shopId && (order as any).shopId !== shopId && user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — order belongs to another shop" }, 403);
+      return c.json({ error: "Forbidden — order belongs to another shop", code: "FORBIDDEN" }, 403);
     }
     return c.json({ order });
   } catch (e) {
@@ -198,40 +198,40 @@ orders.post("/", async (c) => {
     if (user.role === "SUPER_ADMIN") {
       shopId = superShopOverride(c, body as Record<string, unknown>) ?? shopId;
     }
-    if (user.role !== "SUPER_ADMIN" && !shopId) return c.json({ error: "Shop not assigned" }, 403);
-    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN" }, 400);
+    if (user.role !== "SUPER_ADMIN" && !shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+    if (user.role === "SUPER_ADMIN" && !shopId) return c.json({ error: "shopId required for SUPER_ADMIN", code: "SHOP_REQUIRED" }, 400);
 
     // Validate shop exists
     const shop = await prisma.shop.findUnique({ where: { id: shopId! } });
-    if (!shop || (shop as any).deletedAt || !(shop as any).isActive) return c.json({ error: "Shop not found or inactive" }, 404);
+    if (!shop || (shop as any).deletedAt || !(shop as any).isActive) return c.json({ error: "Shop not found or inactive", code: "NOT_FOUND" }, 404);
 
     let { items, total, discount = 0, paymentMethod, customerId, customerName, customerPhone, status = "completed", creditDays, customDays, counterId, splitCash, splitUpi, overrideLimit } = body;
 
     if (!Array.isArray(items) || items.length === 0) {
-      return c.json({ error: "Items required" }, 400);
+      return c.json({ error: "Items required", code: "VALIDATION" }, 400);
     }
     if (!paymentMethod || !["cash", "upi", "khata", "split"].includes(paymentMethod)) {
-      return c.json({ error: "Invalid paymentMethod" }, 400);
+      return c.json({ error: "Invalid paymentMethod", code: "VALIDATION" }, 400);
     }
     // Split-tender breakdown: required for split, forbidden otherwise (single-method
     // semantics stay strict — cash/upi/khata rows keep NULL tender columns).
     const tenderSent = splitCash != null || splitUpi != null;
     if (paymentMethod !== "split" && tenderSent) {
-      return c.json({ error: "splitCash/splitUpi only allowed with paymentMethod 'split'" }, 400);
+      return c.json({ error: "splitCash/splitUpi only allowed with paymentMethod 'split'", code: "VALIDATION" }, 400);
     }
 
     // Counter validation: STAFF always bill on their assigned counter
     // (client value ignored — prevents forged counter attribution).
     // Owner/super: must belong to shop if provided, else first active counter.
     if (user.role === "STAFF") {
-      if (!shopId) return c.json({ error: "Shop not assigned" }, 403);
+      if (!shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
       const sc = await resolveStaffCounter(user.userId, shopId);
-      if (!sc) return c.json({ error: "No counter assigned — contact owner" }, 403);
+      if (!sc) return c.json({ error: "No counter assigned — contact owner", code: "NO_COUNTER" }, 403);
       counterId = sc.id;
     } else if (counterId) {
       const counter = await prisma.counter.findUnique({ where: { id: String(counterId) } });
-      if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive" }, 404);
-      if ((counter as any).shopId !== shopId) return c.json({ error: "Counter does not belong to shop" }, 403);
+      if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive", code: "NOT_FOUND" }, 404);
+      if ((counter as any).shopId !== shopId) return c.json({ error: "Counter does not belong to shop", code: "FORBIDDEN" }, 403);
     } else {
       // auto pick first active counter of shop if not provided
       const firstCounter = await prisma.counter.findFirst({ where: { shopId: shopId!, deletedAt: null, isActive: true } });
@@ -245,22 +245,22 @@ orders.post("/", async (c) => {
     for (const it of items as Record<string, unknown>[]) {
       const lt = parseMoney((it as any).lineTotal);
       const price = parseMoney((it as any).price);
-      if (isNaN(lt) || lt < 0 || lt > MAX_MONEY) return c.json({ error: `Invalid lineTotal for ${(it as any).name}` }, 400);
-      if (isNaN(price) || price < 0 || price > MAX_MONEY) return c.json({ error: `Invalid price for ${(it as any).name}` }, 400);
+      if (isNaN(lt) || lt < 0 || lt > MAX_MONEY) return c.json({ error: `Invalid lineTotal for ${(it as any).name}`, code: "VALIDATION" }, 400);
+      if (isNaN(price) || price < 0 || price > MAX_MONEY) return c.json({ error: `Invalid price for ${(it as any).name}`, code: "VALIDATION" }, 400);
       const q = Number((it as any).quantity ?? (it as any).weight ?? 1);
-      if (isNaN(q) || q <= 0) return c.json({ error: `Invalid quantity/weight for ${(it as any).name}` }, 400);
+      if (isNaN(q) || q <= 0) return c.json({ error: `Invalid quantity/weight for ${(it as any).name}`, code: "VALIDATION" }, 400);
       // lineTotal must match price × qty to the paise (integer-paise compare so
       // binary-float dust like 0.010000000000000009 never causes false rejects)
       const expected = round2(price * q);
-      if (Math.round(lt * 100) !== Math.round(expected * 100)) return c.json({ error: `lineTotal mismatch for ${(it as any).name}: expected ${expected.toFixed(2)}` }, 400);
+      if (Math.round(lt * 100) !== Math.round(expected * 100)) return c.json({ error: `lineTotal mismatch for ${(it as any).name}: expected ${expected.toFixed(2)}`, code: "VALIDATION" }, 400);
       (it as any).lineTotal = lt;
       (it as any).price = price;
       gross = round2(gross + lt);
     }
     gross = round2(gross);
     discount = parseMoney(discount);
-    if (isNaN(discount) || discount < 0 || discount > MAX_MONEY) return c.json({ error: "Discount must be >=0" }, 400);
-    if (discount > gross) return c.json({ error: `Discount (${discount}) cannot exceed gross (${gross})` }, 400);
+    if (isNaN(discount) || discount < 0 || discount > MAX_MONEY) return c.json({ error: "Discount must be >=0", code: "VALIDATION" }, 400);
+    if (discount > gross) return c.json({ error: `Discount (${discount}) cannot exceed gross (${gross})`, code: "VALIDATION" }, 400);
     const netTotal = round2(gross - discount);
     // Use netTotal as the order total (after discount)
     total = netTotal;
@@ -271,10 +271,10 @@ orders.post("/", async (c) => {
     if (paymentMethod === "split") {
       tenderCash = parseMoney(splitCash);
       tenderUpi = parseMoney(splitUpi);
-      if (isNaN(tenderCash) || tenderCash <= 0 || tenderCash > MAX_MONEY) return c.json({ error: "splitCash required (>0, max 2 decimals)" }, 400);
-      if (isNaN(tenderUpi) || tenderUpi <= 0 || tenderUpi > MAX_MONEY) return c.json({ error: "splitUpi required (>0, max 2 decimals)" }, 400);
+      if (isNaN(tenderCash) || tenderCash <= 0 || tenderCash > MAX_MONEY) return c.json({ error: "splitCash required (>0, max 2 decimals)", code: "VALIDATION" }, 400);
+      if (isNaN(tenderUpi) || tenderUpi <= 0 || tenderUpi > MAX_MONEY) return c.json({ error: "splitUpi required (>0, max 2 decimals)", code: "VALIDATION" }, 400);
       if (Math.round(round2(tenderCash + tenderUpi) * 100) !== Math.round(netTotal * 100)) {
-        return c.json({ error: `splitCash + splitUpi must equal total ${netTotal.toFixed(2)}` }, 400);
+        return c.json({ error: `splitCash + splitUpi must equal total ${netTotal.toFixed(2)}`, code: "VALIDATION" }, 400);
       }
     }
 
@@ -393,10 +393,10 @@ orders.post("/", async (c) => {
       } else if (resolvedCustomerId) {
         const existing = await tx.customer.findUnique({ where: { id: resolvedCustomerId }, select: { firstOrderAt: true, deletedAt: true, shopId: true, balance: true, creditLimit: true } });
         if (!existing) {
-          throw new AppError(404, "Customer not found");
+          throw new AppError(404, "Customer not found", "NOT_FOUND");
         }
         if ((existing as any).shopId !== shopId && user.role !== "SUPER_ADMIN") {
-          throw new AppError(403, "Customer belongs to another shop");
+          throw new AppError(403, "Customer belongs to another shop", "FORBIDDEN");
         }
         if (paymentMethod === "khata") {
           const canOverride = overrideLimit === true && (user.role === "SHOP_OWNER" || user.role === "SUPER_ADMIN");
@@ -436,11 +436,11 @@ orders.post("/", async (c) => {
         if (!it.isCustom && it.productId) {
           const pid = String(it.productId);
           const prod = prodById.get(pid) as any;
-          if (!prod) throw new AppError(404, `Product ${(it as any).name} not found`);
+          if (!prod) throw new AppError(404, `Product ${(it as any).name} not found`, "NOT_FOUND");
           if (prod.shopId && prod.shopId !== shopId && user.role !== "SUPER_ADMIN") {
-            throw new AppError(403, `Product ${(it as any).name} does not belong to your shop`);
+            throw new AppError(403, `Product ${(it as any).name} does not belong to your shop`, "FORBIDDEN");
           }
-          if (prod.deletedAt) throw new AppError(404, `Product ${(it as any).name} is deleted`);
+          if (prod.deletedAt) throw new AppError(404, `Product ${(it as any).name} is deleted`, "NOT_FOUND");
         }
       }
 
@@ -456,12 +456,12 @@ orders.post("/", async (c) => {
         if (!it.isCustom && it.shopProductId) {
           const spid = String(it.shopProductId);
           const sp = shopProdMap.get(spid);
-          if (!sp) throw new AppError(404, `Shop product ${(it as any).name} not found`);
+          if (!sp) throw new AppError(404, `Shop product ${(it as any).name} not found`, "NOT_FOUND");
           if (sp.shopId !== shopId && user.role !== "SUPER_ADMIN") {
-            throw new AppError(403, `Shop product ${(it as any).name} does not belong to your shop`);
+            throw new AppError(403, `Shop product ${(it as any).name} does not belong to your shop`, "FORBIDDEN");
           }
-          if (sp.deletedAt) throw new AppError(404, `Shop product ${(it as any).name} is deleted`);
-          if (!sp.isEnabled) throw new AppError(409, `Shop product ${(it as any).name} is not enabled at this shop`);
+          if (sp.deletedAt) throw new AppError(404, `Shop product ${(it as any).name} is deleted`, "NOT_FOUND");
+          if (!sp.isEnabled) throw new AppError(409, `Shop product ${(it as any).name} is not enabled at this shop`, "NOT_ENABLED");
         }
       }
 
@@ -513,7 +513,7 @@ orders.post("/", async (c) => {
           const alloc = allocateShopBatch(spid, qty);
           if (shopBatchMap.has(spid) && !alloc.batchId) {
             const sp = shopProdMap.get(spid) as any;
-            throw new AppError(409, `Insufficient stock for ${sp?.masterProduct?.name ?? (it as any).name}. Requested: ${qty}`);
+            throw new AppError(409, `Insufficient stock for ${sp?.masterProduct?.name ?? (it as any).name}. Requested: ${qty}`, "INSUFFICIENT_STOCK");
           }
           itemAllocations.set(spid, alloc);
         }
@@ -604,7 +604,7 @@ orders.post("/", async (c) => {
           });
           if ((res as any).count === 0) {
             const fresh = await tx.shopProduct.findUnique({ where: { id: spid }, select: { stockQuantity: true, masterProduct: { select: { name: true } } } });
-            throw new AppError(409, `Insufficient stock for ${(fresh as any)?.masterProduct?.name ?? (it as any).name}. Available: ${dec((fresh as any)?.stockQuantity) ?? 0}, requested: ${qty}`);
+            throw new AppError(409, `Insufficient stock for ${(fresh as any)?.masterProduct?.name ?? (it as any).name}. Available: ${dec((fresh as any)?.stockQuantity) ?? 0}, requested: ${qty}`, "INSUFFICIENT_STOCK");
           }
         }
       }
@@ -615,7 +615,7 @@ orders.post("/", async (c) => {
           data: { quantity: { decrement: totalQty } },
         });
         if ((res as any).count === 0) {
-          throw new AppError(409, `Insufficient batch stock for batch ${batchId}`);
+          throw new AppError(409, `Insufficient batch stock for batch ${batchId}`, "INSUFFICIENT_STOCK");
         }
       }
 
@@ -634,7 +634,7 @@ orders.post("/", async (c) => {
           });
           if ((res as any).count === 0) {
             const fresh = await tx.product.findUnique({ where: { id: pid }, select: { stockQuantity: true, name: true } });
-            throw new AppError(409, `Insufficient stock for ${fresh?.name ?? (it as any).name}. Available: ${dec((fresh as any)?.stockQuantity) ?? 0}, requested: ${qty}`);
+            throw new AppError(409, `Insufficient stock for ${fresh?.name ?? (it as any).name}. Available: ${dec((fresh as any)?.stockQuantity) ?? 0}, requested: ${qty}`, "INSUFFICIENT_STOCK");
           }
         }
       }
@@ -654,7 +654,7 @@ orders.post("/", async (c) => {
           data: { quantity: { decrement: totalQty } },
         });
         if ((res as any).count === 0) {
-          throw new AppError(409, `Insufficient batch stock for batch ${batchId}`);
+          throw new AppError(409, `Insufficient batch stock for batch ${batchId}`, "INSUFFICIENT_STOCK");
         }
       }
 
@@ -715,7 +715,7 @@ orders.post("/", async (c) => {
     }
     if (!order) {
       if (orderNumberConflict) throw orderNumberConflict;
-      throw new AppError(500, "Failed to create order");
+      throw new AppError(500, "Failed to create order", "INTERNAL_ERROR");
     }
 
     try {
@@ -761,10 +761,10 @@ orders.patch("/:id/status", async (c) => {
     const body = await c.req.json();
     const next = String(body.status ?? "").trim().toLowerCase();
     const allowedNext = ["confirmed", "packed", "out_for_delivery", "delivered", "cancelled"];
-    if (!allowedNext.includes(next)) return c.json({ error: "Invalid status (confirmed|packed|out_for_delivery|delivered|cancelled)" }, 400);
+    if (!allowedNext.includes(next)) return c.json({ error: "Invalid status (confirmed|packed|out_for_delivery|delivered|cancelled)", code: "VALIDATION" }, 400);
     const existing: any = await prisma.order.findUnique({ where: { id }, include: { items: true } });
-    if (!existing || existing.deletedAt) return c.json({ error: "Order not found" }, 404);
-    if (shopId && existing.shopId && existing.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (!existing || existing.deletedAt) return c.json({ error: "Order not found", code: "NOT_FOUND" }, 404);
+    if (shopId && existing.shopId && existing.shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     if (existing.channel !== "online") return c.json({ error: "Only online orders use status flow", code: "NOT_ONLINE" }, 400);
     const cur = String(existing.status);
     const transitions: Record<string, string[]> = {
@@ -837,18 +837,18 @@ orders.post("/:id/settle", async (c) => {
       if (String(paymentMethod) === "khata") {
         return c.json({ error: "Khata not allowed on pickup collection — cash/UPI only", code: "KHATA_NOT_ALLOWED" }, 400);
       }
-      return c.json({ error: "Invalid paymentMethod (cash|upi|split)" }, 400);
+      return c.json({ error: "Invalid paymentMethod (cash|upi|split)", code: "VALIDATION" }, 400);
     }
     paymentMethod = String(paymentMethod);
     const tenderSent = splitCash != null || splitUpi != null;
     if (paymentMethod !== "split" && tenderSent) {
-      return c.json({ error: "splitCash/splitUpi only allowed with paymentMethod 'split'" }, 400);
+      return c.json({ error: "splitCash/splitUpi only allowed with paymentMethod 'split'", code: "VALIDATION" }, 400);
     }
 
     const existing: any = await prisma.order.findUnique({ where: { id }, include: { items: true, customer: true } });
-    if (!existing || existing.deletedAt) return c.json({ error: "Order not found" }, 404);
+    if (!existing || existing.deletedAt) return c.json({ error: "Order not found", code: "NOT_FOUND" }, 404);
     if (shopId && existing.shopId && existing.shopId !== shopId && user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden" }, 403);
+      return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     }
     if (existing.channel !== "online") {
       return c.json({ error: "Only online pickup orders can be settled at the counter", code: "NOT_ONLINE" }, 400);
@@ -865,16 +865,16 @@ orders.post("/:id/settle", async (c) => {
     // Counter attribution: STAFF pinned to assigned counter (client value ignored);
     // owner/super may pass one, else first active counter of the shop.
     if (user.role === "STAFF") {
-      if (!shopId && !existing.shopId) return c.json({ error: "Shop not assigned" }, 403);
+      if (!shopId && !existing.shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
       const sc = await resolveStaffCounter(user.userId, (shopId ?? existing.shopId) as string);
-      if (!sc) return c.json({ error: "No counter assigned — contact owner" }, 403);
+      if (!sc) return c.json({ error: "No counter assigned — contact owner", code: "NO_COUNTER" }, 403);
       counterId = (sc as any).id;
     } else if (counterId) {
       const counter = await prisma.counter.findUnique({ where: { id: String(counterId) } });
       if (!counter || (counter as any).deletedAt || !(counter as any).isActive) {
-        return c.json({ error: "Counter not found or inactive" }, 404);
+        return c.json({ error: "Counter not found or inactive", code: "NOT_FOUND" }, 404);
       }
-      if ((counter as any).shopId !== existing.shopId) return c.json({ error: "Counter does not belong to shop" }, 403);
+      if ((counter as any).shopId !== existing.shopId) return c.json({ error: "Counter does not belong to shop", code: "FORBIDDEN" }, 403);
     } else {
       const firstCounter = await prisma.counter.findFirst({
         where: { shopId: existing.shopId, deletedAt: null, isActive: true },
@@ -889,13 +889,13 @@ orders.post("/:id/settle", async (c) => {
       tenderCash = parseMoney(splitCash);
       tenderUpi = parseMoney(splitUpi);
       if (isNaN(tenderCash) || tenderCash <= 0 || tenderCash > MAX_MONEY) {
-        return c.json({ error: "splitCash required (>0, max 2 decimals)" }, 400);
+        return c.json({ error: "splitCash required (>0, max 2 decimals)", code: "VALIDATION" }, 400);
       }
       if (isNaN(tenderUpi) || tenderUpi <= 0 || tenderUpi > MAX_MONEY) {
-        return c.json({ error: "splitUpi required (>0, max 2 decimals)" }, 400);
+        return c.json({ error: "splitUpi required (>0, max 2 decimals)", code: "VALIDATION" }, 400);
       }
       if (Math.round(round2(tenderCash + tenderUpi) * 100) !== Math.round(total * 100)) {
-        return c.json({ error: `splitCash + splitUpi must equal order total ${total.toFixed(2)}` }, 400);
+        return c.json({ error: `splitCash + splitUpi must equal order total ${total.toFixed(2)}`, code: "VALIDATION" }, 400);
       }
     }
 
@@ -941,8 +941,8 @@ orders.delete("/:id", async (c) => {
       where: { id },
       include: { items: true, ledgerEntries: { where: { deletedAt: null } } },
     });
-    if (!existing || (existing as any).deletedAt) return c.json({ error: "Not found" }, 404);
-    if (shopId && (existing as any).shopId && (existing as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (!existing || (existing as any).deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
+    if (shopId && (existing as any).shopId && (existing as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     if ((existing as any).ledgerEntries?.length > 0) {
       return c.json(
         { error: "Order has linked khata entries — settle or delete them first", code: "LEDGER_LINKED", ledgerEntryIds: (existing as any).ledgerEntries.map((e: any) => e.id) },
@@ -1004,9 +1004,9 @@ orders.post("/:id/restore", async (c) => {
   const { user, shopId } = getShopScope(c);
   try {
     const existing = await prisma.order.findUnique({ where: { id }, include: { items: true } });
-    if (!existing) return c.json({ error: "Not found" }, 404);
+    if (!existing) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     if (!(existing as any).deletedAt) return c.json({ order: existing, message: "Already active" });
-    if (shopId && (existing as any).shopId && (existing as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
+    if (shopId && (existing as any).shopId && (existing as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     const orderTotal = Number((existing as any).total ?? 0);
     const customerId = (existing as any).customerId as string | null;
     try {
@@ -1019,14 +1019,14 @@ orders.post("/:id/restore", async (c) => {
             // Re-apply ShopProduct stock (new common inventory)
             if (it.shopProductId) {
               const sp = await tx.shopProduct.findUnique({ where: { id: String(it.shopProductId) } });
-              if (!sp || (sp as any).deletedAt) throw new AppError(409, `Cannot restore — shop product ${(it as any).name} is deleted`);
+              if (!sp || (sp as any).deletedAt) throw new AppError(409, `Cannot restore — shop product ${(it as any).name} is deleted`, "NOT_FOUND");
               const res = await tx.shopProduct.updateMany({
                 where: { id: String(it.shopProductId), stockQuantity: { gte: qty } },
                 data: { stockQuantity: { decrement: qty } },
               });
               if ((res as any).count === 0) {
                 const fresh = await tx.shopProduct.findUnique({ where: { id: String(it.shopProductId) }, select: { stockQuantity: true, masterProduct: { select: { name: true } } } });
-                throw new AppError(409, `Cannot restore — insufficient stock for ${(fresh as any)?.masterProduct?.name ?? (it as any).name}`);
+                throw new AppError(409, `Cannot restore — insufficient stock for ${(fresh as any)?.masterProduct?.name ?? (it as any).name}`, "INSUFFICIENT_STOCK");
               }
               // Re-decrement ShopProductBatch quantity (FEFO — consume from the same batch)
               if (it.shopProductBatchId) {
@@ -1035,21 +1035,21 @@ orders.post("/:id/restore", async (c) => {
                   data: { quantity: { decrement: qty } },
                 });
                 if ((batchRes as any).count === 0) {
-                  throw new AppError(409, `Cannot restore — insufficient batch stock for ${(it as any).name}`);
+                  throw new AppError(409, `Cannot restore — insufficient batch stock for ${(it as any).name}`, "INSUFFICIENT_STOCK");
                 }
               }
             }
             // Re-apply Product stock (legacy backward compat)
             if (it.productId) {
               const prod = await tx.product.findUnique({ where: { id: String(it.productId) } });
-              if (!prod || (prod as any).deletedAt) throw new AppError(409, `Cannot restore — product ${(it as any).name} is deleted`);
+              if (!prod || (prod as any).deletedAt) throw new AppError(409, `Cannot restore — product ${(it as any).name} is deleted`, "NOT_FOUND");
               const res = await tx.product.updateMany({
                 where: { id: String(it.productId), stockQuantity: { gte: qty } },
                 data: { stockQuantity: { decrement: qty } },
               });
               if ((res as any).count === 0) {
                 const fresh = await tx.product.findUnique({ where: { id: String(it.productId) }, select: { stockQuantity: true, name: true } });
-                throw new AppError(409, `Cannot restore — insufficient stock for ${fresh?.name ?? (it as any).name}`);
+                throw new AppError(409, `Cannot restore — insufficient stock for ${fresh?.name ?? (it as any).name}`, "INSUFFICIENT_STOCK");
               }
               // Re-decrement batch quantity (FEFO — consume from the same batch)
               if (it.batchId) {
@@ -1058,7 +1058,7 @@ orders.post("/:id/restore", async (c) => {
                   data: { quantity: { decrement: qty } },
                 });
                 if ((batchRes as any).count === 0) {
-                  throw new AppError(409, `Cannot restore — insufficient batch stock for ${(it as any).name}`);
+                  throw new AppError(409, `Cannot restore — insufficient batch stock for ${(it as any).name}`, "INSUFFICIENT_STOCK");
                 }
               }
             }

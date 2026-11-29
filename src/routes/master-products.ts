@@ -68,7 +68,7 @@ masterProducts.get("/:id", async (c) => {
       return c.json({ error: "Forbidden — SUPER_ADMIN only", code: "FORBIDDEN" }, 403);
     }
     const product = await prisma.masterProduct.findUnique({ where: { id } });
-    if (!product || product.deletedAt) return c.json({ error: "Not found" }, 404);
+    if (!product || product.deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
     return c.json({ masterProduct: product });
   } catch (e) {
     const appErr = toAppError(e);
@@ -87,10 +87,10 @@ masterProducts.post("/", async (c) => {
     const { name, category, brand, barcode, is_loose, unit, basePrice, imageUrl, preset_weights, preset_prices } = body as any;
 
     if (!name || !category) {
-      return c.json({ error: "name and category required" }, 400);
+      return c.json({ error: "name and category required", code: "VALIDATION" }, 400);
     }
-    if (name.length > 200) return c.json({ error: "Name too long (max 200)" }, 400);
-    if (category.length > 100) return c.json({ error: "Category too long (max 100)" }, 400);
+    if (name.length > 200) return c.json({ error: "Name too long (max 200)", code: "VALIDATION" }, 400);
+    if (category.length > 100) return c.json({ error: "Category too long (max 100)", code: "VALIDATION" }, 400);
 
     if (barcode) {
       const trimmed = String(barcode).trim();
@@ -101,7 +101,7 @@ masterProducts.post("/", async (c) => {
     let bp: number | null = null;
     if (basePrice != null && String(basePrice).trim() !== "") {
       bp = parseMoney(basePrice);
-      if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) return c.json({ error: "Invalid basePrice" }, 400);
+      if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) return c.json({ error: "Invalid basePrice", code: "VALIDATION" }, 400);
     }
 
     const product = await prisma.masterProduct.create({
@@ -134,7 +134,7 @@ masterProducts.patch("/:id", async (c) => {
       return c.json({ error: "Forbidden — SUPER_ADMIN only", code: "FORBIDDEN" }, 403);
     }
     const existing = await prisma.masterProduct.findUnique({ where: { id } });
-    if (!existing || existing.deletedAt) return c.json({ error: "Not found" }, 404);
+    if (!existing || existing.deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
 
     const body = await c.req.json();
     const data: Record<string, unknown> = {};
@@ -153,7 +153,7 @@ masterProducts.patch("/:id", async (c) => {
       if (data.basePrice == null || String(data.basePrice).trim() === "") data.basePrice = null;
       else {
         const bp = parseMoney(data.basePrice);
-        if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) return c.json({ error: "Invalid basePrice" }, 400);
+        if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) return c.json({ error: "Invalid basePrice", code: "VALIDATION" }, 400);
         data.basePrice = bp;
       }
     }
@@ -167,7 +167,7 @@ masterProducts.patch("/:id", async (c) => {
     if (data.preset_prices != null) data.preset_prices = Array.isArray(data.preset_prices) ? (data.preset_prices as unknown[]).map((v: unknown) => parseMoney(v)).filter((n: number) => !isNaN(n)) : [];
     if (data.isActive != null) data.isActive = Boolean(data.isActive);
 
-    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields" }, 400);
+    if (Object.keys(data).length === 0) return c.json({ error: "No valid fields", code: "VALIDATION" }, 400);
 
     const product = await prisma.masterProduct.update({ where: { id }, data });
     return c.json({ masterProduct: product });
@@ -186,7 +186,7 @@ masterProducts.delete("/:id", async (c) => {
       return c.json({ error: "Forbidden — SUPER_ADMIN only", code: "FORBIDDEN" }, 403);
     }
     const existing = await prisma.masterProduct.findUnique({ where: { id } });
-    if (!existing || existing.deletedAt) return c.json({ error: "Not found" }, 404);
+    if (!existing || existing.deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
 
     // Block if any shop product references it
     const refs = await prisma.shopProduct.findFirst({ where: { masterProductId: id, deletedAt: null } });
@@ -209,8 +209,8 @@ masterProducts.post("/batch", async (c) => {
     }
     const body = await c.req.json();
     const items = (body as any).items;
-    if (!Array.isArray(items) || items.length === 0) return c.json({ error: "items[] required" }, 400);
-    if (items.length > 500) return c.json({ error: "Max 500 rows per batch" }, 400);
+    if (!Array.isArray(items) || items.length === 0) return c.json({ error: "items[] required", code: "VALIDATION" }, 400);
+    if (items.length > 500) return c.json({ error: "Max 500 rows per batch", code: "VALIDATION" }, 400);
 
     const errors: Array<{ index: number; error: string }> = [];
     const prepared: Array<Record<string, unknown>> = [];
@@ -249,13 +249,13 @@ masterProducts.post("/batch", async (c) => {
         preset_prices: Array.isArray(r.preset_prices) ? r.preset_prices.map((v: unknown) => parseMoney(v)).filter((n: number) => !isNaN(n)) : [],
       });
     }
-    if (errors.length) return c.json({ error: "Batch validation failed", errors }, 400);
+    if (errors.length) return c.json({ error: "Batch validation failed", code: "VALIDATION", errors }, 400);
 
     // DB barcode clash check
     if (seenBarcodes.size) {
       const existing = await prisma.masterProduct.findMany({ where: { barcode: { in: [...seenBarcodes] }, deletedAt: null }, select: { barcode: true } });
       if (existing.length) {
-        return c.json({ error: "Barcode already exists", barcodes: existing.map((e: any) => e.barcode) }, 409);
+        return c.json({ error: "Barcode already exists", code: "BARCODE_TAKEN", barcodes: existing.map((e: any) => e.barcode) }, 409);
       }
     }
 

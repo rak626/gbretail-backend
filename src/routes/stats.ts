@@ -18,7 +18,7 @@ stats.get("/", async (c) => {
 
     const shopFilter: Record<string, unknown> = shopId ? { shopId } : {};
     const accessError = !shopId && user.role !== "SUPER_ADMIN" ? true : false;
-    if (accessError) return c.json({ error: "Shop not assigned" }, 403);
+    if (accessError) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
 
     const [todayOrders, totalOrders, totalRevenueAgg, customersCount, stockCandidates] = await Promise.all([
       prisma.order.findMany({ where: { createdAt: { gte: todayStart, lte: todayEnd }, deletedAt: null, ...shopFilter } as any, select: { total: true, paymentMethod: true, cashAmount: true, upiAmount: true } }),

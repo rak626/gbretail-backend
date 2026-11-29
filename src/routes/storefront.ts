@@ -104,7 +104,7 @@ function publicShopProduct(sp: any) {
 
 async function ensureOnlineShop(shopId: string) {
   const shop: any = await prisma.shop.findUnique({ where: { id: shopId } });
-  if (!shop || shop.deletedAt || !shop.isActive) throw new AppError(404, "Shop not found");
+  if (!shop || shop.deletedAt || !shop.isActive) throw new AppError(404, "Shop not found", "NOT_FOUND");
   if (!shop.isOnlineEnabled) throw new AppError(403, "Online ordering is disabled for this shop", "ONLINE_DISABLED");
   return shop;
 }
@@ -148,7 +148,7 @@ store.get("/shops", async (c) => {
 store.get("/shops/:id", async (c) => {
   try {
     const shop: any = await prisma.shop.findUnique({ where: { id: c.req.param("id") } });
-    if (!shop || shop.deletedAt || !shop.isActive) return c.json({ error: "Shop not found" }, 404);
+    if (!shop || shop.deletedAt || !shop.isActive) return c.json({ error: "Shop not found", code: "NOT_FOUND" }, 404);
     if (!shop.isOnlineEnabled) return c.json({ error: "Online ordering is disabled for this shop", code: "ONLINE_DISABLED" }, 403);
     const cats = await prisma.product.findMany({
       where: { shopId: shop.id, deletedAt: null, isOnline: true } as any,
@@ -220,10 +220,10 @@ store.post("/register", async (c) => {
     const email = normalizeEmail(body.email);
     const address = body.address ? String(body.address).trim().slice(0, 500) : null;
     const password = String(body.password ?? "");
-    if (!name) return c.json({ error: "Name required" }, 400);
-    if (!phone || !/^\d{10}$/.test(phone)) return c.json({ error: "Valid 10-digit phone required" }, 400);
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "Valid email required" }, 400);
-    if (password.length < 6 || password.length > 100) return c.json({ error: "Password must be 6-100 chars" }, 400);
+    if (!name) return c.json({ error: "Name required", code: "VALIDATION" }, 400);
+    if (!phone || !/^\d{10}$/.test(phone)) return c.json({ error: "Valid 10-digit phone required", code: "VALIDATION" }, 400);
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "Valid email required", code: "VALIDATION" }, 400);
+    if (password.length < 6 || password.length > 100) return c.json({ error: "Password must be 6-100 chars", code: "VALIDATION" }, 400);
 
     const phoneTaken: any = await prisma.onlineUser.findUnique({ where: { phone } });
     if (phoneTaken) return c.json({ error: "Phone already registered — login instead", code: "PHONE_TAKEN" }, 409);
@@ -251,15 +251,15 @@ store.post("/login", async (c) => {
   try {
     const body: any = await c.req.json();
     const password = String(body.password ?? "");
-    if (!password) return c.json({ error: "Password required" }, 400);
+    if (!password) return c.json({ error: "Password required", code: "VALIDATION" }, 400);
     const email = normalizeEmail(body.email);
     const phone = normalizePhone(body.phone ?? body.email);
     let row: any = null;
     if (email && email.includes("@")) row = await prisma.onlineUser.findUnique({ where: { email } });
     if (!row && phone) row = await prisma.onlineUser.findUnique({ where: { phone } });
-    if (!row) return c.json({ error: "Invalid credentials" }, 401);
+    if (!row) return c.json({ error: "Invalid credentials", code: "UNAUTHORIZED" }, 401);
     const ok = await bcrypt.compare(password, row.passwordHash);
-    if (!ok) return c.json({ error: "Invalid credentials" }, 401);
+    if (!ok) return c.json({ error: "Invalid credentials", code: "UNAUTHORIZED" }, 401);
     const token = signOnlineToken({ onlineUserId: row.id, role: "ONLINE_USER", email: row.email, name: row.name });
     setCookie(c, "customerToken", token, { httpOnly: true, secure: config.isProduction, sameSite: "Lax", path: "/", maxAge: 7 * 24 * 60 * 60 });
     return c.json({ accessToken: token, user: sanitizeOnlineUser(row) });
@@ -278,7 +278,7 @@ store.post("/logout", async (c) => {
 store.get("/me", requireCustomerAuth as any, async (c) => {
   const cust: any = (c as any).get("customer");
   const row: any = await prisma.onlineUser.findUnique({ where: { id: cust.id } });
-  if (!row) return c.json({ error: "Not found" }, 404);
+  if (!row) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
   return c.json({ user: sanitizeOnlineUser(row) });
 });
 
@@ -308,14 +308,14 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
     if (!shop.codEnabled) return c.json({ error: "COD is disabled for this shop", code: "COD_DISABLED" }, 403);
 
     const items = body.items;
-    if (!Array.isArray(items) || items.length === 0 || items.length > 50) return c.json({ error: "items[1..50] required" }, 400);
+    if (!Array.isArray(items) || items.length === 0 || items.length > 50) return c.json({ error: "items[1..50] required", code: "VALIDATION" }, 400);
     const fulfilment = String(body.fulfilment ?? "pickup").toLowerCase();
-    if (!["pickup", "delivery"].includes(fulfilment)) return c.json({ error: "fulfilment must be pickup|delivery" }, 400);
-    if (fulfilment === "pickup" && !shop.pickupEnabled) return c.json({ error: "Pickup is disabled for this shop" }, 403);
-    if (fulfilment === "delivery" && !shop.deliveryEnabled) return c.json({ error: "Delivery is disabled for this shop" }, 403);
+    if (!["pickup", "delivery"].includes(fulfilment)) return c.json({ error: "fulfilment must be pickup|delivery", code: "VALIDATION" }, 400);
+    if (fulfilment === "pickup" && !shop.pickupEnabled) return c.json({ error: "Pickup is disabled for this shop", code: "PICKUP_DISABLED" }, 403);
+    if (fulfilment === "delivery" && !shop.deliveryEnabled) return c.json({ error: "Delivery is disabled for this shop", code: "DELIVERY_DISABLED" }, 403);
     const deliveryAddress = body.deliveryAddress ? String(body.deliveryAddress).trim().slice(0, 500) : null;
     const deliveryPhone = normalizePhone(body.deliveryPhone ?? cust.phone);
-    if (fulfilment === "delivery" && !deliveryAddress) return c.json({ error: "deliveryAddress required for delivery" }, 400);
+    if (fulfilment === "delivery" && !deliveryAddress) return c.json({ error: "deliveryAddress required for delivery", code: "VALIDATION" }, 400);
 
     idemKey = getIdempotencyKey(c, body);
     if (idemKey && !isValidIdempotencyKey(idemKey)) return c.json({ error: "Invalid Idempotency-Key", code: "INVALID_IDEMPOTENCY_KEY" }, 400);
@@ -449,8 +449,8 @@ store.post("/orders/:id/cancel", requireCustomerAuth as any, async (c) => {
     const cust: any = (c as any).get("customer");
     const id = c.req.param("id");
     const existing: any = await prisma.order.findUnique({ where: { id }, include: { items: true } });
-    if (!existing || existing.deletedAt) return c.json({ error: "Order not found" }, 404);
-    if (existing.onlineUserId !== cust.id) return c.json({ error: "Forbidden" }, 403);
+    if (!existing || existing.deletedAt) return c.json({ error: "Order not found", code: "NOT_FOUND" }, 404);
+    if (existing.onlineUserId !== cust.id) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     if (existing.status !== "pending") return c.json({ error: "Only pending orders can be cancelled", code: "NOT_CANCELLABLE" }, 409);
     const total = dec(existing.total);
     await prisma.$transaction(async (tx: any) => {

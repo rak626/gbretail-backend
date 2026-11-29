@@ -64,7 +64,7 @@ analytics.get("/summary", async (c) => {
   const user = (c as any).get("user" as any) as any;
   const { shopId: rawShopId } = getShopScope(c);
   const shopId = rawShopId === "all" ? null : rawShopId;
-  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
   const shopFilter: Record<string, unknown> = shopId ? { shopId } : {};
 
   const ck = cacheKey(c);
@@ -422,7 +422,7 @@ analytics.get("/sections", async (c) => {
   const isSuper = user?.role === "SUPER_ADMIN";
   const queryShopId = (c.req.query("shopId") || null) === "all" ? null : (c.req.query("shopId") || null);
   const scopeShopId = isSuper ? queryShopId : user?.shopId || null;
-  if (!scopeShopId && !isSuper) return c.json({ error: "Shop not assigned" }, 403);
+  if (!scopeShopId && !isSuper) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
   const shopFilter: Record<string, unknown> = scopeShopId ? { shopId: scopeShopId } : {};
 
   const ck = cacheKey(c);
@@ -588,7 +588,7 @@ analytics.get("/export", async (c) => {
   const user = (c as any).get("user" as any) as any;
   const { shopId: rawShopId } = getShopScope(c);
   const shopId = rawShopId === "all" ? null : rawShopId;
-  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned" }, 403);
+  if (!shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
   const shopFilter: Record<string, unknown> = shopId ? { shopId } : {};
 
   try {

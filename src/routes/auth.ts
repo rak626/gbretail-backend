@@ -46,20 +46,20 @@ auth.post("/login", async (c) => {
     const password = String(body.password ?? "");
     const counterId = body.counterId ? String(body.counterId) : null;
 
-    if (!email || !password) return c.json({ error: "Email and password required" }, 400);
+    if (!email || !password) return c.json({ error: "Email and password required", code: "VALIDATION" }, 400);
 
     const user = await prisma.user.findFirst({ where: { email, deletedAt: null }, include: { shop: { select: { id: true, code: true, name: true, address: true, receiptName: true, gstin: true, upiId: true, phone: true, receiptFooter: true, isActive: true, deletedAt: true } }, counter: { select: { id: true, name: true } } } });
-    if (!user || (user as any).deletedAt) return c.json({ error: "Invalid credentials" }, 401);
-    if (!(user as any).isActive) return c.json({ error: "Account disabled" }, 403);
+    if (!user || (user as any).deletedAt) return c.json({ error: "Invalid credentials", code: "UNAUTHORIZED" }, 401);
+    if (!(user as any).isActive) return c.json({ error: "Account disabled", code: "ACCOUNT_DISABLED" }, 403);
     // Deactivated shop blocks its staff/owner at login, refresh, and every
     // authenticated call (requireAuth re-checks). Super admin unaffected.
     if ((user as any).role !== "SUPER_ADMIN" && (user as any).shopId) {
       const sh = (user as any).shop;
-      if (!sh || (sh as any).deletedAt || !(sh as any).isActive) return c.json({ error: "Shop disabled" }, 403);
+      if (!sh || (sh as any).deletedAt || !(sh as any).isActive) return c.json({ error: "Shop disabled", code: "SHOP_DISABLED" }, 403);
     }
 
     const ok = await verifyPassword(password, (user as any).passwordHash);
-    if (!ok) return c.json({ error: "Invalid credentials" }, 401);
+    if (!ok) return c.json({ error: "Invalid credentials", code: "UNAUTHORIZED" }, 401);
 
     // Counter resolution:
     // - STAFF: owner-assigned counter auto-attaches (request value ignored);
@@ -69,16 +69,16 @@ auth.post("/login", async (c) => {
     let resolvedCounterName: string | null = null;
     if ((user as any).role === "STAFF") {
       const shopId = (user as any).shopId;
-      if (!shopId) return c.json({ error: "Shop not assigned — contact admin" }, 403);
+      if (!shopId) return c.json({ error: "Shop not assigned — contact admin", code: "NO_SHOP" }, 403);
       const sc = await resolveStaffCounter(user.id, shopId);
-      if (!sc) return c.json({ error: "No counter assigned — contact owner" }, 403);
+      if (!sc) return c.json({ error: "No counter assigned — contact owner", code: "NO_COUNTER" }, 403);
       resolvedCounterId = sc.id;
       resolvedCounterName = sc.name;
     } else if (counterId) {
       const counter = await prisma.counter.findUnique({ where: { id: counterId } });
-      if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive" }, 404);
+      if (!counter || (counter as any).deletedAt || !(counter as any).isActive) return c.json({ error: "Counter not found or inactive", code: "NOT_FOUND" }, 404);
       if (user.role !== "SUPER_ADMIN" && (counter as any).shopId !== (user as any).shopId) {
-        return c.json({ error: "Counter does not belong to your shop" }, 403);
+        return c.json({ error: "Counter does not belong to your shop", code: "FORBIDDEN" }, 403);
       }
       resolvedCounterId = counterId;
       resolvedCounterName = (counter as any).name ?? null;
@@ -138,7 +138,7 @@ auth.post("/refresh", async (c) => {
     let token: string | undefined;
     const body = await c.req.json().catch(() => ({}));
     token = body.refreshToken || getCookie(c, "refreshToken");
-    if (!token) return c.json({ error: "Refresh token required" }, 401);
+    if (!token) return c.json({ error: "Refresh token required", code: "UNAUTHORIZED" }, 401);
 
     const decoded = verifyRefreshToken(token) as any;
     const user = await prisma.user.findUnique({ where: { id: decoded.userId }, include: { shop: { select: { id: true, code: true, name: true, address: true, receiptName: true, gstin: true, upiId: true, phone: true, receiptFooter: true, isActive: true, deletedAt: true } } } });
@@ -212,7 +212,7 @@ auth.post("/refresh", async (c) => {
   } catch (e) {
     const msg = e instanceof Error ? e.message : "Refresh failed";
     if (msg.includes("expired")) return c.json({ error: "Refresh token expired — login again", code: "TOKEN_EXPIRED" }, 401);
-    return c.json({ error: "Invalid refresh token" }, 401);
+    return c.json({ error: "Invalid refresh token", code: "UNAUTHORIZED" }, 401);
   }
 });
 
@@ -265,7 +265,7 @@ auth.get("/me", requireAuth as any, async (c) => {
   const payload = (c as any).get("user" as any) as any;
   try {
     const user = await prisma.user.findUnique({ where: { id: payload.userId }, include: { shop: { select: { id: true, code: true, name: true, address: true, receiptName: true, gstin: true, upiId: true, phone: true, receiptFooter: true } }, counter: { select: { id: true, name: true } } } });
-    if (!user || (user as any).deletedAt) return c.json({ error: "User not found" }, 404);
+    if (!user || (user as any).deletedAt) return c.json({ error: "User not found", code: "NOT_FOUND" }, 404);
     // Return fresh shop/counter list for POS header
     let counters: unknown[] = [];
     if ((user as any).shopId) {
@@ -297,31 +297,31 @@ auth.get("/verify", async (c) => {
     const m = cookie.match(/(?:^|;\s*)accessToken=([^;]+)/);
     if (m) token = decodeURIComponent(m[1]);
   }
-  if (!token) return c.json({ valid: false, error: "No token" }, 401);
+  if (!token) return c.json({ valid: false, error: "No token", code: "UNAUTHORIZED" }, 401);
   try {
     const p = verifyAccessToken(token);
     const row = await prisma.user.findUnique({
       where: { id: (p as any).userId },
       select: { isActive: true, deletedAt: true, role: true, shopId: true, tokenVersion: true, shop: { select: { isActive: true, deletedAt: true } } } as any,
     });
-    if (!row || (row as any).deletedAt || !(row as any).isActive) return c.json({ valid: false, error: "Account disabled" }, 403);
-    if (((p as any).tv ?? 0) !== ((row as any).tokenVersion ?? 0)) return c.json({ valid: false, error: "Session revoked" }, 401);
+    if (!row || (row as any).deletedAt || !(row as any).isActive) return c.json({ valid: false, error: "Account disabled", code: "ACCOUNT_DISABLED" }, 403);
+    if (((p as any).tv ?? 0) !== ((row as any).tokenVersion ?? 0)) return c.json({ valid: false, error: "Session revoked", code: "SESSION_REVOKED" }, 401);
     if ((p as any).jti) {
       let sess: unknown = null;
       try {
         sess = await prisma.session.findUnique({ where: { jti: (p as any).jti } });
       } catch {
-        return c.json({ valid: false, error: "Database unavailable" }, 503);
+        return c.json({ valid: false, error: "Database unavailable", code: "DB_NOT_CONFIGURED" }, 503);
       }
-      if (sess && (sess as any).revokedAt) return c.json({ valid: false, error: "Session revoked" }, 401);
+      if (sess && (sess as any).revokedAt) return c.json({ valid: false, error: "Session revoked", code: "SESSION_REVOKED" }, 401);
     }
     if ((row as any).role !== "SUPER_ADMIN" && (row as any).shopId) {
       const sh = (row as any).shop;
-      if (!sh || (sh as any).deletedAt || !(sh as any).isActive) return c.json({ valid: false, error: "Shop disabled" }, 403);
+      if (!sh || (sh as any).deletedAt || !(sh as any).isActive) return c.json({ valid: false, error: "Shop disabled", code: "SHOP_DISABLED" }, 403);
     }
     return c.json({ valid: true, payload: p });
   } catch (e) {
-    return c.json({ valid: false, error: e instanceof Error ? e.message : "Invalid" }, 401);
+    return c.json({ valid: false, error: e instanceof Error ? e.message : "Invalid", code: "UNAUTHORIZED" }, 401);
   }
 });
 
