@@ -410,7 +410,7 @@ ledger.patch("/:id", async (c) => {
     const action = (body.action ?? "settle").toLowerCase();
 
     const entry = await prisma.ledgerEntry.findUnique({ where: { id }, include: { customer: true } });
-    if (!entry || (entry as any).deletedAt) return c.json({ error: "Ledger entry not found" }, 404);
+    if (!entry || (entry as any).deletedAt) return c.json({ error: "Khata entry not found" }, 404);
     if (shopId && (entry as any).shopId && (entry as any).shopId !== shopId && user.role !== "SUPER_ADMIN") return c.json({ error: "Forbidden" }, 403);
 
     if (action === "settle" || action === "paid" || action === "collect") {
