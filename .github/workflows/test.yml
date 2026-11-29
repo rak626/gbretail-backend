@@ -37,4 +37,5 @@ jobs:
       - run: npx prisma migrate deploy
       - run: npm run db:extensions
       - run: npm run typecheck
+      - run: npm run lint
       - run: npm test

@@ -117,7 +117,7 @@ analytics.get("/summary", async (c) => {
     let discountCurrent = 0;
     let profitCurrentGross = 0; // before discount
     let profitCurrentNet = 0; // after discount
-    let ordersCount = orders.length;
+    const ordersCount = orders.length;
 
     // For category & top products aggregation
     const categoryMap = new Map<string, { gross: number; net: number; profit: number; qty: number }>();
