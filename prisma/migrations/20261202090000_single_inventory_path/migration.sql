@@ -110,21 +110,31 @@ JOIN "MasterProduct" m
       AND m."name" = g."name" AND m."category" = g."category")
 ORDER BY g."key", m."id";
 
--- Old product ID -> (master ID, new ShopProduct ID). Reuse the legacy ID unless
--- it is already taken by a ShopProduct row, in which case keep the mapping.
+-- Old product ID -> (master ID, target ShopProduct ID). If the master is already
+-- enabled at that shop, point at the existing row and mark the pair as reused so
+-- its price/stock/threshold are never overwritten. Otherwise reuse the legacy ID
+-- unless it is already taken, in which case generate a new ID.
 CREATE TEMP TABLE "_legacy_product_map" (
     "oldId" TEXT PRIMARY KEY,
     "masterId" TEXT NOT NULL,
-    "newId" TEXT NOT NULL
+    "newId" TEXT NOT NULL,
+    "reusedExisting" BOOLEAN NOT NULL
 );
 
-INSERT INTO "_legacy_product_map" ("oldId", "masterId", "newId")
+INSERT INTO "_legacy_product_map" ("oldId", "masterId", "newId", "reusedExisting")
 SELECT
     p."id",
     mm."masterId",
-    CASE WHEN EXISTS (SELECT 1 FROM "ShopProduct" sp WHERE sp."id" = p."id")
-         THEN 'spl_' || REPLACE(gen_random_uuid()::TEXT, '-', '')
-         ELSE p."id" END
+    COALESCE(
+        (SELECT sp."id" FROM "ShopProduct" sp
+         WHERE sp."shopId" = p."shopId" AND sp."masterProductId" = mm."masterId"
+         ORDER BY sp."id" LIMIT 1),
+        CASE WHEN EXISTS (SELECT 1 FROM "ShopProduct" sp WHERE sp."id" = p."id")
+             THEN 'spl_' || REPLACE(gen_random_uuid()::TEXT, '-', '')
+             ELSE p."id" END
+    ),
+    EXISTS (SELECT 1 FROM "ShopProduct" sp
+            WHERE sp."shopId" = p."shopId" AND sp."masterProductId" = mm."masterId")
 FROM "Product" p
 JOIN "_legacy_master_map" mm
   ON mm."key" = CASE WHEN NULLIF(btrim(p."barcode"), '') IS NOT NULL
@@ -155,7 +165,8 @@ SELECT
 FROM "Product" p
 JOIN "_legacy_product_map" pm ON pm."oldId" = p."id"
 JOIN "MasterProduct" mp ON mp."id" = pm."masterId"
-WHERE p."deletedAt" IS NULL;
+WHERE p."deletedAt" IS NULL AND NOT pm."reusedExisting"
+ON CONFLICT ("shopId", "masterProductId") DO NOTHING;
 
 -- Batches keep their IDs where possible; remap on collision as for products.
 CREATE TEMP TABLE "_legacy_batch_map" (
@@ -170,8 +181,14 @@ SELECT
     CASE WHEN EXISTS (SELECT 1 FROM "ShopProductBatch" sb WHERE sb."id" = b."id")
          THEN 'sbl_' || REPLACE(gen_random_uuid()::TEXT, '-', '')
          ELSE b."id" END,
-    pm."newId"
+    COALESCE(
+        (SELECT sp."id" FROM "ShopProduct" sp
+         WHERE sp."shopId" = p."shopId" AND sp."masterProductId" = pm."masterId"
+         ORDER BY sp."id" LIMIT 1),
+        pm."newId"
+    )
 FROM "ProductBatch" b
+JOIN "Product" p ON p."id" = b."productId"
 JOIN "_legacy_product_map" pm ON pm."oldId" = b."productId"
 WHERE b."deletedAt" IS NULL;
 
@@ -189,8 +206,14 @@ WHERE b."deletedAt" IS NULL;
 -- Order history: custom items keep NULL IDs; rows already on the new path are
 -- not overwritten.
 UPDATE "OrderItem" oi
-SET "shopProductId" = pm."newId"
+SET "shopProductId" = COALESCE(
+    (SELECT sp."id" FROM "ShopProduct" sp
+     WHERE sp."shopId" = p."shopId" AND sp."masterProductId" = pm."masterId"
+     ORDER BY sp."id" LIMIT 1),
+    pm."newId"
+)
 FROM "_legacy_product_map" pm
+JOIN "Product" p ON p."id" = pm."oldId"
 WHERE oi."productId" = pm."oldId" AND oi."shopProductId" IS NULL;
 
 UPDATE "OrderItem" oi
