@@ -30,8 +30,14 @@ describe("shop scoping", () => {
     const p = testPrisma();
     const shop2 = await p.shop.create({ data: { id: "shop_other", code: "GB-OTHER", name: "Other" } });
     await p.shopOrderSeq.create({ data: { shopId: shop2.id, lastNo: 0 } });
-    const prod = await p.product.create({
-      data: { id: "pother", shopId: shop2.id, name: "OP", category: "T", price: 10, costPrice: 7, stockQuantity: 10 } as any,
+    const master = await p.masterProduct.create({
+      data: { id: "mpother", name: "OP", category: "T", unit: "pcs", basePrice: 10, isActive: true },
+    });
+    const prod = await p.shopProduct.create({
+      data: {
+        id: "spother", shopId: shop2.id, masterProductId: master.id,
+        shopPrice: 10, costPrice: 7, stockQuantity: 10,
+      },
     });
     const order = await p.order.create({
       data: { orderNumber: "ORD-OTHER-1", shopId: shop2.id, total: 10, discount: 0, paymentMethod: "cash" as any, items: { create: [{ name: "OP", price: 10, unit: "pcs", quantity: 1, lineTotal: 10 }] } },

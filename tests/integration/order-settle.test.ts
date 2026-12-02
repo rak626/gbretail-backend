@@ -16,10 +16,10 @@ beforeEach(async () => {
   seed = await seedShop();
   const p = testPrisma();
   await p.shop.update({ where: { id: "shop_test" }, data: { city: "TestCity", isOnlineEnabled: true } });
-  await p.product.update({ where: { id: "ptest1" }, data: { isOnline: true } as any });
+  await p.shopProduct.update({ where: { id: "sp1" }, data: { isOnline: true } });
 });
 
-/** Register a global online account and place a pickup order (2 × ptest1 @ 100). */
+/** Register a global online account and place a pickup order (2 × sp1 @ 100). */
 async function placePickupOrder(phone = "9876543210", email = "pickup@online.test") {
   const reg = await app.request("/api/store/register", {
     method: "POST",
@@ -31,7 +31,7 @@ async function placePickupOrder(phone = "9876543210", email = "pickup@online.tes
   const orderRes = await app.request("/api/store/orders", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ shopId: "shop_test", items: [{ productId: "ptest1", qty: 2 }], fulfilment: "pickup" }),
+    body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 2 }], fulfilment: "pickup" }),
   });
   expect(orderRes.status).toBe(201);
   return { order: ((await orderRes.json()) as any).order, token };
@@ -41,7 +41,7 @@ describe("counter settlement (online pickup → paid at POS)", () => {
   it("staff settles pending order with cash: delivered, no second sale", async () => {
     const { order } = await placePickupOrder();
     const p = testPrisma();
-    const stockBefore = Number((await p.product.findUnique({ where: { id: "ptest1" } }))!.stockQuantity);
+    const stockBefore = Number((await p.shopProduct.findUnique({ where: { id: "sp1" } }))!.stockQuantity);
     const custBefore = await p.customer.findFirst({ where: { phone: "9876543210" } });
 
     const staff = await login(app, "staff@test.local", "staffpass1");
@@ -61,7 +61,7 @@ describe("counter settlement (online pickup → paid at POS)", () => {
     expect(settled.userId).toBe(seed.staffId);
 
     // No stock movement, no customer aggregate change — sale was booked at creation
-    expect(Number((await p.product.findUnique({ where: { id: "ptest1" } }))!.stockQuantity)).toBe(stockBefore);
+    expect(Number((await p.shopProduct.findUnique({ where: { id: "sp1" } }))!.stockQuantity)).toBe(stockBefore);
     const custAfter = await p.customer.findFirst({ where: { phone: "9876543210" } });
     expect(custAfter!.totalOrders).toBe(custBefore!.totalOrders);
     expect(Number(custAfter!.totalSpent)).toBe(Number(custBefore!.totalSpent));
@@ -150,7 +150,7 @@ describe("counter settlement (online pickup → paid at POS)", () => {
       method: "POST",
       headers: authHeaders(staff),
       body: JSON.stringify({
-        items: [{ productId: "ptest1", name: "Test Prod 1", price: 100, quantity: 1, lineTotal: 100 }],
+        items: [{ shopProductId: "sp1", name: "Test Prod 1", price: 100, quantity: 1, lineTotal: 100 }],
         paymentMethod: "cash",
       }),
     });

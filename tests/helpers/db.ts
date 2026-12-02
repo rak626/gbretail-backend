@@ -31,7 +31,7 @@ export async function closeTestPrisma(): Promise<void> {
 export async function truncateAll(): Promise<void> {
   const p = testPrisma();
   await p.$executeRawUnsafe(
-    `TRUNCATE "Session","LedgerEntry","OrderItem","Order","Customer","OnlineUser","ProductBatch","StockTransferItem","StockTransfer","Product","ShopProduct","ShopProductBatch","MasterProduct","ShopOrderSeq","Counter","User","Shop" RESTART IDENTITY CASCADE`
+    `TRUNCATE "Session","StockAlertAcknowledgement","StockAlert","LedgerEntry","OrderItem","Order","Customer","OnlineUser","ProductBatch","StockTransferItem","StockTransfer","Product","ShopProduct","ShopProductBatch","MasterProduct","ShopOrderSeq","Counter","User","Shop" RESTART IDENTITY CASCADE`
   );
 }
 
@@ -40,7 +40,10 @@ export type Seed = {
   ownerId: string;
   staffId: string;
   counterId: string;
+  // Legacy IDs remain seeded while /api/products still exists (removed in Task 10).
   productIds: string[];
+  masterProductIds: string[];
+  shopProductIds: string[];
 };
 
 export async function seedShop(): Promise<Seed> {
@@ -56,33 +59,58 @@ export async function seedShop(): Promise<Seed> {
   const staff = await p.user.create({
     data: { email: "staff@test.local", name: "Staff", passwordHash: await hashPassword("staffpass1"), role: "STAFF" as any, shopId: shop.id, counterId: counter.id },
   });
-  const mk = (id: string, name: string, price: number) =>
-    p.product.create({
-      data: { id, shopId: shop.id, name, category: "Test", price, costPrice: price * 0.7, stockQuantity: 100, lowStockThreshold: 5 } as any,
+  // One master catalog entry per product, with per-shop stock and pricing.
+  const masterProductIds = ["mp1", "mp2", "mp3"];
+  const shopProductIds = ["sp1", "sp2", "sp3"];
+  const productIds = ["ptest1", "ptest2", "ptest3"];
+  for (const [index, name] of ["Test Prod 1", "Test Prod 2", "Test Prod 3"].entries()) {
+    // Legacy rows stay seeded until Task 10 deletes /api/products.
+    await p.product.create({
+      data: {
+        id: productIds[index]!,
+        shopId: shop.id,
+        name,
+        category: "Test",
+        price: [100, 50, 25][index]!,
+        costPrice: [70, 35, 17.5][index]!,
+        stockQuantity: 100,
+        lowStockThreshold: 5,
+      },
     });
-  const p1 = await mk("ptest1", "Test Prod 1", 100);
-  const p2 = await mk("ptest2", "Test Prod 2", 50);
-  const p3 = await mk("ptest3", "Test Prod 3", 25);
+    await p.masterProduct.create({
+      data: {
+        id: masterProductIds[index]!,
+        name,
+        category: "Test",
+        unit: "pcs",
+        basePrice: [100, 50, 25][index]!,
+        ratePerKg: null,
+        isActive: true,
+      },
+    });
+    await p.shopProduct.create({
+      data: {
+        id: shopProductIds[index]!,
+        shopId: shop.id,
+        masterProductId: masterProductIds[index]!,
+        isEnabled: true,
+        shopPrice: [100, 50, 25][index]!,
+        shopRatePerKg: null,
+        costPrice: [70, 35, 17.5][index]!,
+        stockQuantity: 100,
+        lowStockThreshold: 5,
+        isOnline: false,
+      },
+    });
+  }
 
-  // MasterProducts + ShopProducts for the online storefront (common inventory)
-  const mp1 = await p.masterProduct.create({
-    data: { id: "mp1", name: "Test Prod 1", category: "Test", unit: "pcs", basePrice: 100, isActive: true } as any,
-  });
-  const mp2 = await p.masterProduct.create({
-    data: { id: "mp2", name: "Test Prod 2", category: "Test", unit: "pcs", basePrice: 50, isActive: true } as any,
-  });
-  const mp3 = await p.masterProduct.create({
-    data: { id: "mp3", name: "Test Prod 3", category: "Test", unit: "pcs", basePrice: 25, isActive: true } as any,
-  });
-  await p.shopProduct.create({
-    data: { id: "sp1", shopId: shop.id, masterProductId: mp1.id, isEnabled: true, isOnline: false, stockQuantity: 100, lowStockThreshold: 5, costPrice: 70 } as any,
-  });
-  await p.shopProduct.create({
-    data: { id: "sp2", shopId: shop.id, masterProductId: mp2.id, isEnabled: true, isOnline: false, stockQuantity: 100, lowStockThreshold: 5, costPrice: 35 } as any,
-  });
-  await p.shopProduct.create({
-    data: { id: "sp3", shopId: shop.id, masterProductId: mp3.id, isEnabled: true, isOnline: false, stockQuantity: 100, lowStockThreshold: 5, costPrice: 17.5 } as any,
-  });
-
-  return { shopId: shop.id, ownerId: owner.id, staffId: staff.id, counterId: counter.id, productIds: [p1.id, p2.id, p3.id] };
+  return {
+    shopId: shop.id,
+    ownerId: owner.id,
+    staffId: staff.id,
+    counterId: counter.id,
+    productIds,
+    masterProductIds,
+    shopProductIds,
+  };
 }

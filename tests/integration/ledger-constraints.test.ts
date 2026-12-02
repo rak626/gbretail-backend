@@ -72,7 +72,7 @@ describe("ledger", () => {
 describe("db constraints + health", () => {
   it("CHECK blocks negative stock and bad creditDays", async () => {
     const p = testPrisma();
-    await expect(p.product.update({ where: { id: "ptest1" }, data: { stockQuantity: -1 } as any })).rejects.toThrow();
+    await expect(p.shopProduct.update({ where: { id: "sp1" }, data: { stockQuantity: -1 } })).rejects.toThrow();
     await expect(
       p.ledgerEntry.create({
         data: { shopId: "shop_test", customerId: (await p.customer.create({ data: { shopId: "shop_test", name: "C" } })).id, amount: 10, creditDays: 0, dueDate: new Date(), status: "pending" as any },
