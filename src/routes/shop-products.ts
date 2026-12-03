@@ -1,5 +1,5 @@
 import { Hono, type Context } from "hono";
-import { Prisma, type ShopProduct } from "@prisma/client";
+import { Prisma, type ShopProduct, type ShopProductBatch } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
 import { getShopScope } from "../lib/shopScope.js";
 import { canBrowseMasterCatalog, requireAuth, requireInventoryWrite, requireShopManage } from "../middleware/auth.js";
@@ -7,12 +7,41 @@ import type { JwtPayload } from "../lib/auth.js";
 import { dec, MAX_MONEY, parseMoney } from "../lib/money.js";
 import { toAppError } from "../lib/errors.js";
 import { recordStockTransition } from "../lib/stockAlerts.js";
+import { validateBatchInput } from "../lib/validators.js";
 
 const shopProducts = new Hono();
 
 shopProducts.use("*", requireAuth as any);
 
 type ShopProductWithMaster = Prisma.ShopProductGetPayload<{ include: { masterProduct: true } }>;
+
+// Batch create and PATCH share the validator used by the legacy /api/products/batches
+// routes (deleted in a later task), so both paths enforce the same field rules.
+type ValidBatchInput = ReturnType<typeof validateBatchInput>;
+const BATCH_FIELDS = ["batchNo", "expiryDate", "mrp", "costPrice", "quantity"] as const;
+
+function parseBatchInput(body: Record<string, unknown>):
+  | { ok: true; value: ValidBatchInput }
+  | { ok: false; error: string } {
+  try {
+    return { ok: true, value: validateBatchInput(body) };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "Invalid batch" };
+  }
+}
+
+type BatchOutcome =
+  | { kind: "not_found" }
+  | { kind: "forbidden" }
+  | { kind: "invalid"; error: string }
+  | { kind: "ok"; batch: ShopProductBatch };
+type BatchFailure = Exclude<BatchOutcome, { kind: "ok" }>;
+
+function batchFailure(c: Context, outcome: BatchFailure) {
+  if (outcome.kind === "forbidden") return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+  if (outcome.kind === "invalid") return c.json({ error: outcome.error, code: "VALIDATION" }, 400);
+  return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
+}
 
 function currentUser(c: Context): JwtPayload | undefined {
   return c.get("user") as JwtPayload | undefined;
@@ -114,6 +143,240 @@ shopProducts.get("/master/:masterProductId", async (c) => {
       orderBy: [{ shop: { name: "asc" } }],
     });
     return c.json({ shopProducts: items.map((item) => forViewer(item, user)) });
+  } catch (e) {
+    const appErr = toAppError(e);
+    return c.json({ error: appErr.message, code: appErr.code }, appErr.status as 400 | 404 | 409 | 500 | 503);
+  }
+});
+
+// ============================================================================
+// Shop-product batches — expiry / MRP / FEFO lots (owner only)
+// These routes MUST stay above the /:id routes below: Hono matches in
+// declaration order, so a later /:id could shadow /batches.
+// ============================================================================
+
+// GET /api/shop-products/batches?shopProductId=&activeOnly=1
+shopProducts.get("/batches", requireShopManage, async (c) => {
+  const { shopId } = getShopScope(c);
+  if (!shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+  const shopProductId = c.req.query("shopProductId");
+  const activeOnly = !["0", "false"].includes((c.req.query("activeOnly") ?? "").toLowerCase());
+  try {
+    // The caller is pinned to its JWT shop; a query shopId is never trusted.
+    const where: Prisma.ShopProductBatchWhereInput = { shopProduct: { shopId } };
+    if (shopProductId) where.shopProductId = shopProductId;
+    if (activeOnly) where.deletedAt = null;
+    const batches = await prisma.shopProductBatch.findMany({
+      where,
+      orderBy: [{ expiryDate: "asc" }, { createdAt: "desc" }],
+    });
+    return c.json({ batches });
+  } catch (e) {
+    const appErr = toAppError(e);
+    return c.json({ error: appErr.message, code: appErr.code }, appErr.status as 400 | 404 | 409 | 500 | 503);
+  }
+});
+
+// POST /api/shop-products/batches — receive stock into a new batch
+shopProducts.post("/batches", requireShopManage, async (c) => {
+  const { shopId } = getShopScope(c);
+  if (!shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+  try {
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const shopProductId = body.shopProductId ? String(body.shopProductId) : "";
+    if (!shopProductId) return c.json({ error: "shopProductId required", code: "VALIDATION" }, 400);
+    const parsed = parseBatchInput(body);
+    if (!parsed.ok) return c.json({ error: parsed.error, code: "VALIDATION" }, 400);
+    const input = parsed.value;
+
+    const outcome = await prisma.$transaction(async (tx): Promise<BatchOutcome> => {
+      const product = await tx.shopProduct.findUnique({ where: { id: shopProductId } });
+      if (!product || product.deletedAt) return { kind: "not_found" };
+      if (product.shopId !== shopId) return { kind: "forbidden" };
+
+      const created = await tx.shopProductBatch.create({
+        data: {
+          shopProductId,
+          batchNo: input.batchNo,
+          expiryDate: input.expiryDate ?? undefined,
+          mrp: input.mrp ?? undefined,
+          costPrice: input.costPrice,
+          quantity: input.quantity,
+          receivedAt: new Date(),
+        },
+      });
+      const written = await tx.shopProduct.updateMany({
+        where: { id: shopProductId, deletedAt: null },
+        data: { stockQuantity: { increment: input.quantity } },
+      });
+      if (written.count === 0) return { kind: "not_found" };
+      const after = await tx.shopProduct.findUniqueOrThrow({ where: { id: shopProductId } });
+      await recordStockTransition(tx, {
+        shopId,
+        shopProductId,
+        before: product.stockQuantity,
+        after: after.stockQuantity,
+        threshold: product.lowStockThreshold,
+      });
+      return { kind: "ok", batch: created };
+    });
+
+    if (outcome.kind !== "ok") return batchFailure(c, outcome);
+    return c.json({ batch: outcome.batch }, 201);
+  } catch (e) {
+    const appErr = toAppError(e);
+    return c.json({ error: appErr.message, code: appErr.code }, appErr.status as 400 | 404 | 409 | 500 | 503);
+  }
+});
+
+// PATCH /api/shop-products/batches/:id — edit batch fields and adjust stock by the delta
+shopProducts.patch("/batches/:id", requireShopManage, async (c) => {
+  const { shopId } = getShopScope(c);
+  if (!shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+  const id = c.req.param("id")!;
+  try {
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const present = BATCH_FIELDS.filter((field) => field in body);
+    if (present.length === 0) return c.json({ error: "No valid fields", code: "VALIDATION" }, 400);
+
+    const existing = await prisma.shopProductBatch.findUnique({ where: { id }, include: { shopProduct: true } });
+    if (!existing || existing.deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
+    if (existing.shopProduct.shopId !== shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+
+    // Reuse the create validator so create and edit enforce identical rules.
+    const parsed = parseBatchInput({
+      batchNo: existing.batchNo,
+      expiryDate: existing.expiryDate,
+      mrp: existing.mrp,
+      costPrice: existing.costPrice,
+      quantity: existing.quantity,
+      ...body,
+    });
+    if (!parsed.ok) return c.json({ error: parsed.error, code: "VALIDATION" }, 400);
+
+    const data: Prisma.ShopProductBatchUpdateInput = {};
+    if (present.includes("batchNo")) data.batchNo = parsed.value.batchNo;
+    if (present.includes("expiryDate")) data.expiryDate = parsed.value.expiryDate;
+    if (present.includes("mrp")) data.mrp = parsed.value.mrp;
+    if (present.includes("costPrice")) data.costPrice = parsed.value.costPrice;
+    if (present.includes("quantity")) data.quantity = parsed.value.quantity;
+    const newQuantity = parsed.value.quantity;
+
+    const outcome = await prisma.$transaction(async (tx): Promise<BatchOutcome> => {
+      const current = await tx.shopProductBatch.findUnique({ where: { id }, include: { shopProduct: true } });
+      if (!current || current.deletedAt) return { kind: "not_found" };
+      if (current.shopProduct.shopId !== shopId) return { kind: "forbidden" };
+
+      // Quantities are NUMERIC(12,3); round the delta to that scale so float
+      // subtraction cannot leave a phantom increment on the stock column.
+      const delta = Math.round((newQuantity - dec(current.quantity)) * 1000) / 1000;
+      if (delta !== 0) {
+        const before = current.shopProduct.stockQuantity;
+        if (dec(before) + delta < 0) return { kind: "invalid", error: "Insufficient stock" };
+        const written = await tx.shopProduct.updateMany({
+          where: {
+            id: current.shopProductId,
+            deletedAt: null,
+            ...(delta < 0 ? { stockQuantity: { gte: -delta } } : {}),
+          },
+          data: { stockQuantity: { increment: delta } },
+        });
+        if (written.count === 0) return { kind: "invalid", error: "Insufficient stock" };
+        const after = await tx.shopProduct.findUniqueOrThrow({ where: { id: current.shopProductId } });
+        await recordStockTransition(tx, {
+          shopId,
+          shopProductId: current.shopProductId,
+          before,
+          after: after.stockQuantity,
+          threshold: current.shopProduct.lowStockThreshold,
+        });
+      }
+      const batch = await tx.shopProductBatch.update({ where: { id }, data });
+      return { kind: "ok", batch };
+    });
+
+    if (outcome.kind !== "ok") return batchFailure(c, outcome);
+    return c.json({ batch: outcome.batch });
+  } catch (e) {
+    const appErr = toAppError(e);
+    return c.json({ error: appErr.message, code: appErr.code }, appErr.status as 400 | 404 | 409 | 500 | 503);
+  }
+});
+
+// DELETE /api/shop-products/batches/:id — soft delete returns the batch's stock
+shopProducts.delete("/batches/:id", requireShopManage, async (c) => {
+  const { shopId } = getShopScope(c);
+  if (!shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+  const id = c.req.param("id")!;
+  try {
+    const outcome = await prisma.$transaction(async (tx): Promise<BatchOutcome> => {
+      const current = await tx.shopProductBatch.findUnique({ where: { id }, include: { shopProduct: true } });
+      if (!current || current.deletedAt) return { kind: "not_found" };
+      if (current.shopProduct.shopId !== shopId) return { kind: "forbidden" };
+
+      const delta = -dec(current.quantity);
+      if (delta < 0) {
+        const written = await tx.shopProduct.updateMany({
+          where: { id: current.shopProductId, deletedAt: null, stockQuantity: { gte: -delta } },
+          data: { stockQuantity: { increment: delta } },
+        });
+        if (written.count === 0) return { kind: "invalid", error: "Insufficient stock" };
+      }
+      const batch = await tx.shopProductBatch.update({ where: { id }, data: { deletedAt: new Date() } });
+      const after = await tx.shopProduct.findUniqueOrThrow({ where: { id: current.shopProductId } });
+      await recordStockTransition(tx, {
+        shopId,
+        shopProductId: current.shopProductId,
+        before: current.shopProduct.stockQuantity,
+        after: after.stockQuantity,
+        threshold: current.shopProduct.lowStockThreshold,
+      });
+      return { kind: "ok", batch };
+    });
+
+    if (outcome.kind !== "ok") return batchFailure(c, outcome);
+    return c.json({ success: true, softDeleted: true, batch: outcome.batch });
+  } catch (e) {
+    const appErr = toAppError(e);
+    return c.json({ error: appErr.message, code: appErr.code }, appErr.status as 400 | 404 | 409 | 500 | 503);
+  }
+});
+
+// POST /api/shop-products/batches/:id/restore — put the batch's stock back
+shopProducts.post("/batches/:id/restore", requireShopManage, async (c) => {
+  const { shopId } = getShopScope(c);
+  if (!shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+  const id = c.req.param("id")!;
+  try {
+    const outcome = await prisma.$transaction(async (tx): Promise<BatchOutcome | { kind: "already_active"; batch: ShopProductBatch }> => {
+      const current = await tx.shopProductBatch.findUnique({ where: { id }, include: { shopProduct: true } });
+      if (!current) return { kind: "not_found" };
+      if (current.shopProduct.shopId !== shopId) return { kind: "forbidden" };
+      if (!current.deletedAt) return { kind: "already_active", batch: current };
+
+      const delta = dec(current.quantity);
+      if (delta > 0) {
+        const written = await tx.shopProduct.updateMany({
+          where: { id: current.shopProductId, deletedAt: null },
+          data: { stockQuantity: { increment: delta } },
+        });
+        if (written.count === 0) return { kind: "not_found" };
+      }
+      const batch = await tx.shopProductBatch.update({ where: { id }, data: { deletedAt: null } });
+      const after = await tx.shopProduct.findUniqueOrThrow({ where: { id: current.shopProductId } });
+      await recordStockTransition(tx, {
+        shopId,
+        shopProductId: current.shopProductId,
+        before: current.shopProduct.stockQuantity,
+        after: after.stockQuantity,
+        threshold: current.shopProduct.lowStockThreshold,
+      });
+      return { kind: "ok", batch };
+    });
+
+    if (outcome.kind === "already_active") return c.json({ batch: outcome.batch, message: "Already active" });
+    if (outcome.kind !== "ok") return batchFailure(c, outcome);
+    return c.json({ batch: outcome.batch });
   } catch (e) {
     const appErr = toAppError(e);
     return c.json({ error: appErr.message, code: appErr.code }, appErr.status as 400 | 404 | 409 | 500 | 503);
