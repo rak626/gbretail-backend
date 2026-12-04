@@ -22,7 +22,7 @@ describe("ledger", () => {
       method: "POST",
       headers: authHeaders(token),
       body: JSON.stringify({
-        items: [{ productId: "ptest1", name: "T1", price: 100, unit: "pcs", quantity: 1, lineTotal: 100 }],
+        items: [{ shopProductId: "sp1", name: "T1", price: 100, unit: "pcs", quantity: 1, lineTotal: 100 }],
         total: 100,
         paymentMethod: "khata",
         customerName: "Khata Guy",

@@ -23,7 +23,7 @@ describe("cursor pagination", () => {
         method: "POST",
         headers: authHeaders(token, { "Idempotency-Key": `cur-ord-${i}` }),
         body: JSON.stringify({
-          items: [{ productId: "ptest3", name: "T3", price: 25, unit: "pcs", quantity: 1, lineTotal: 25 }],
+          items: [{ shopProductId: "sp3", name: "T3", price: 25, unit: "pcs", quantity: 1, lineTotal: 25 }],
           total: 25,
           paymentMethod: "cash",
         }),
