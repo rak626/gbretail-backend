@@ -21,6 +21,7 @@ import storefront from "./routes/storefront.js";
 import transfers from "./routes/transfers.js";
 import masterProducts from "./routes/master-products.js";
 import shopProducts from "./routes/shop-products.js";
+import stockAlerts from "./routes/stock-alerts.js";
 
 export function createApp() {
   const app = new Hono();
@@ -148,6 +149,7 @@ export function createApp() {
   app.route("/api/transfers", transfers);
   app.route("/api/master-products", masterProducts);
   app.route("/api/shop-products", shopProducts);
+  app.route("/api/stock-alerts", stockAlerts);
 
   // 404
   app.notFound((c) => c.json({ error: "Not Found", code: "NOT_FOUND", path: c.req.path }, 404));
