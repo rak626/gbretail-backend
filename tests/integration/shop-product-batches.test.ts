@@ -269,4 +269,43 @@ describe("shop-product batch CRUD", () => {
     expect(badPatch.status).toBe(400);
     expect(await stock("sp1")).toBe(120);
   });
+
+  it("rolls back the batch create when the guarded stock update affects no rows", async () => {
+    const p = testPrisma();
+    // Force the race deterministically: the BEFORE INSERT trigger soft-deletes
+    // the ShopProduct inside the same transaction, so the guarded updateMany
+    // that follows the batch insert matches zero rows.
+    await p.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "sg_batches_invalidate" ON "ShopProductBatch"`);
+    await p.$executeRawUnsafe(`DROP FUNCTION IF EXISTS "sg_batches_invalidate_sp"()`);
+    await p.$executeRawUnsafe(`
+      CREATE FUNCTION "sg_batches_invalidate_sp"() RETURNS trigger AS $$
+      BEGIN
+        UPDATE "ShopProduct" SET "deletedAt" = now() WHERE id = NEW."shopProductId";
+        RETURN NEW;
+      END; $$ LANGUAGE plpgsql
+    `);
+    await p.$executeRawUnsafe(`
+      CREATE TRIGGER "sg_batches_invalidate" BEFORE INSERT ON "ShopProductBatch"
+      FOR EACH ROW EXECUTE FUNCTION "sg_batches_invalidate_sp"()
+    `);
+    try {
+      const h = authHeaders(await tokenFor("owner@test.local"));
+      const res = await app.request("/api/shop-products/batches", {
+        method: "POST",
+        headers: h,
+        body: JSON.stringify(batchInput({ batchNo: "ROLLBACK" })),
+      });
+      expect(res.status).toBe(404);
+      expect(((await res.json()) as { code: string }).code).toBe("NOT_FOUND");
+
+      // The failed stock update must roll the batch insert back with it.
+      expect(await p.shopProductBatch.count({ where: { shopProductId: "sp1" } })).toBe(0);
+      const product = await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } });
+      expect(product.deletedAt).toBeNull();
+      expect(Number(product.stockQuantity)).toBe(100);
+    } finally {
+      await p.$executeRawUnsafe(`DROP TRIGGER IF EXISTS "sg_batches_invalidate" ON "ShopProductBatch"`);
+      await p.$executeRawUnsafe(`DROP FUNCTION IF EXISTS "sg_batches_invalidate_sp"()`);
+    }
+  });
 });

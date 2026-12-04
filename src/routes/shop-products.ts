@@ -5,7 +5,7 @@ import { getShopScope } from "../lib/shopScope.js";
 import { canBrowseMasterCatalog, requireAuth, requireInventoryWrite, requireShopManage } from "../middleware/auth.js";
 import type { JwtPayload } from "../lib/auth.js";
 import { dec, MAX_MONEY, parseMoney } from "../lib/money.js";
-import { toAppError } from "../lib/errors.js";
+import { AppError, toAppError } from "../lib/errors.js";
 import { recordStockTransition } from "../lib/stockAlerts.js";
 import { validateBatchInput } from "../lib/validators.js";
 
@@ -209,7 +209,10 @@ shopProducts.post("/batches", requireShopManage, async (c) => {
         where: { id: shopProductId, deletedAt: null },
         data: { stockQuantity: { increment: input.quantity } },
       });
-      if (written.count === 0) return { kind: "not_found" };
+      // Throw, never return: returning would COMMIT the batch insert above and
+      // leave a batch with no stock increment while answering 404. The catch
+      // outside the transaction maps this AppError to 404/NOT_FOUND.
+      if (written.count === 0) throw new AppError(404, "Not found", "NOT_FOUND");
       const after = await tx.shopProduct.findUniqueOrThrow({ where: { id: shopProductId } });
       await recordStockTransition(tx, {
         shopId,
