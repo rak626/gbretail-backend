@@ -150,11 +150,21 @@ store.get("/shops/:id", async (c) => {
     const shop: any = await prisma.shop.findUnique({ where: { id: c.req.param("id") } });
     if (!shop || shop.deletedAt || !shop.isActive) return c.json({ error: "Shop not found", code: "NOT_FOUND" }, 404);
     if (!shop.isOnlineEnabled) return c.json({ error: "Online ordering is disabled for this shop", code: "ONLINE_DISABLED" }, 403);
-    const cats = await prisma.product.findMany({
-      where: { shopId: shop.id, deletedAt: null, isOnline: true } as any,
-      select: { category: true }, distinct: ["category"], orderBy: { category: "asc" },
+    // Same ShopProduct/MasterProduct projection as the listing endpoint —
+    // categories come from the master catalog, never the legacy Product row.
+    const listed = await prisma.shopProduct.findMany({
+      where: {
+        shopId: shop.id,
+        deletedAt: null,
+        isEnabled: true,
+        isOnline: true,
+        masterProduct: { deletedAt: null, isActive: true },
+      },
+      select: { masterProduct: { select: { category: true } } },
     });
-    return c.json({ shop: publicShop(shop), categories: cats.map((r: any) => r.category) });
+    const categories = [...new Set(listed.map((sp) => sp.masterProduct.category).filter((cat): cat is string => !!cat))]
+      .sort((a, b) => a.localeCompare(b));
+    return c.json({ shop: publicShop(shop), categories });
   } catch (e) {
     const appErr = toAppError(e);
     return c.json({ error: appErr.message, code: appErr.code }, 500);
@@ -290,7 +300,7 @@ function istDateParts(d = new Date()): { yyyy: string; mm: string; dd: string } 
   return { yyyy: map.year, mm: map.month, dd: map.day };
 }
 
-// POST /api/store/orders {shopId, items:[{productId,qty}], fulfilment, deliveryAddress, deliveryPhone, notes}
+// POST /api/store/orders {shopId, items:[{shopProductId,qty}], fulfilment, deliveryAddress, deliveryPhone, notes}
 // Global account orders from any shop: shopId comes from the cart. The order
 // attaches to the shop's POS customer row (found-or-created by phone) so shop
 // history, khata and stats keep working; onlineUserId links it to the account.
@@ -309,6 +319,13 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
 
     const items = body.items;
     if (!Array.isArray(items) || items.length === 0 || items.length > 50) return c.json({ error: "items[1..50] required", code: "VALIDATION" }, 400);
+    // One inventory path: every billable line must identify a ShopProduct.
+    // A legacy productId-only line is rejected, never silently billed.
+    for (const it of items as Record<string, unknown>[]) {
+      if (!it.shopProductId) {
+        return c.json({ error: `Line requires shopProductId`, code: "VALIDATION" }, 400);
+      }
+    }
     const fulfilment = String(body.fulfilment ?? "pickup").toLowerCase();
     if (!["pickup", "delivery"].includes(fulfilment)) return c.json({ error: "fulfilment must be pickup|delivery", code: "VALIDATION" }, 400);
     if (fulfilment === "pickup" && !shop.pickupEnabled) return c.json({ error: "Pickup is disabled for this shop", code: "PICKUP_DISABLED" }, 403);
@@ -320,9 +337,15 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
     idemKey = getIdempotencyKey(c, body);
     if (idemKey && !isValidIdempotencyKey(idemKey)) return c.json({ error: "Invalid Idempotency-Key", code: "INVALID_IDEMPOTENCY_KEY" }, 400);
 
-    // Resolve prices/availability server-side — ShopProduct catalog first
-    // (listings serve ShopProduct ids), legacy Product rows as fallback.
+    // Resolve prices/availability server-side from the ShopProduct catalog —
+    // the same rows the storefront listing serves.
     const { lines, gross } = await resolveCheckoutLines(items, shopId);
+    // The resolver's return type still models a legacy line; the guard above
+    // rejects legacy-only carts, so narrow to shop lines before any write.
+    const shopLines = lines.map((l) => {
+      if (l.kind !== "shop") throw new AppError(400, "Legacy productId is not supported", "VALIDATION");
+      return l;
+    });
     // Delivery fee / minimums from shop online config
     let deliveryFee = 0;
     if (fulfilment === "delivery") {
@@ -334,7 +357,7 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
     const minOrder = dec(shop.minOrderAmount);
     if (minOrder > 0 && total < minOrder) return c.json({ error: `Minimum order is ₹${minOrder.toFixed(2)}`, code: "MIN_ORDER" }, 422);
 
-    orderFingerprint = idemKey ? fingerprint({ total, fulfilment, shopId, items: lines.map((l) => ({ productId: l.ref, qty: l.qty, lineTotal: l.lineTotal })), customer: cust.id }) : null;
+    orderFingerprint = idemKey ? fingerprint({ total, fulfilment, shopId, items: shopLines.map((l) => ({ shopProductId: l.ref, qty: l.qty, lineTotal: l.lineTotal })), customer: cust.id }) : null;
     if (idemKey) {
       const dup: any = await prisma.order.findFirst({ where: { shopId, idempotencyKey: idemKey }, include: { items: true } });
       if (dup) {
@@ -374,31 +397,19 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
           channel: "online", fulfilment, deliveryAddress, deliveryPhone, notes,
           ...(idemKey ? { idempotencyKey: idemKey, idempotencyFingerprint: orderFingerprint } : {}),
           items: {
-            create: lines.map((l) =>
-              l.kind === "shop"
-                ? {
-                    productId: null, shopProductId: l.sp.id, name: l.mp.name, price: l.unitPrice,
-                    unit: l.mp.unit ?? "pcs",
-                    quantity: l.mp.is_loose ? null : l.qty, weight: l.mp.is_loose ? l.qty : null,
-                    lineTotal: l.lineTotal, isCustom: false, costPrice: dec(l.sp.costPrice), category: l.mp.category ?? null,
-                  }
-                : {
-                    productId: l.p.id, shopProductId: null, name: l.p.name, price: l.unitPrice,
-                    unit: l.p.unit ?? "pcs",
-                    quantity: l.p.is_loose ? null : l.qty, weight: l.p.is_loose ? l.qty : null,
-                    lineTotal: l.lineTotal, isCustom: false, costPrice: dec(l.p.costPrice), category: l.p.category ?? null,
-                  }
-            ),
+            create: shopLines.map((l) => ({
+              productId: null, shopProductId: l.sp.id, name: l.mp.name, price: l.unitPrice,
+              unit: l.mp.unit ?? "pcs",
+              quantity: l.mp.is_loose ? null : l.qty, weight: l.mp.is_loose ? l.qty : null,
+              lineTotal: l.lineTotal, isCustom: false, costPrice: dec(l.sp.costPrice), category: l.mp.category ?? null,
+            })),
           },
         },
         include: { items: true },
       });
-      for (const l of lines) {
-        const res =
-          l.kind === "shop"
-            ? await tx.shopProduct.updateMany({ where: { id: l.sp.id, stockQuantity: { gte: l.qty } }, data: { stockQuantity: { decrement: l.qty } } })
-            : await tx.product.updateMany({ where: { id: l.p.id, stockQuantity: { gte: l.qty } }, data: { stockQuantity: { decrement: l.qty } } });
-        if (res.count === 0) throw new AppError(409, `Out of stock: ${l.kind === "shop" ? l.mp.name : l.p.name}`, "OUT_OF_STOCK");
+      for (const l of shopLines) {
+        const res = await tx.shopProduct.updateMany({ where: { id: l.sp.id, stockQuantity: { gte: l.qty } }, data: { stockQuantity: { decrement: l.qty } } });
+        if (res.count === 0) throw new AppError(409, `Out of stock: ${l.mp.name}`, "OUT_OF_STOCK");
       }
       const now = new Date();
       await tx.customer.update({ where: { id: posCust.id }, data: { totalSpent: { increment: total }, totalOrders: { increment: 1 }, lastOrderAt: now } });
@@ -459,12 +470,9 @@ store.post("/orders/:id/cancel", requireCustomerAuth as any, async (c) => {
         if (it.isCustom) continue;
         const qty = Number(it.quantity ?? it.weight ?? 0);
         if (qty <= 0) continue;
-        // Shop lines win when both ids are present — mirrors order creation,
-        // which only decrements the ShopProduct row for shop lines.
+        // One inventory path: only the ShopProduct row owns stock.
         if (it.shopProductId) {
           await tx.shopProduct.updateMany({ where: { id: String(it.shopProductId) }, data: { stockQuantity: { increment: qty } } });
-        } else if (it.productId) {
-          await tx.product.updateMany({ where: { id: String(it.productId) }, data: { stockQuantity: { increment: qty } } });
         }
       }
       if (existing.customerId) {

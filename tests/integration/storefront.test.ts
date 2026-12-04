@@ -267,4 +267,67 @@ describe("storefront (global online identity on core backend)", () => {
     });
     expect(st.status).toBe(200);
   });
+
+  it("rejects a legacy productId-only line; shopProductId-only checkout decrements ShopProduct", async () => {
+    const p = testPrisma();
+    // Make the legacy Product online so the old fallback would happily bill it.
+    await p.product.update({ where: { id: "ptest1" }, data: { isOnline: true, onlinePrice: 90 } });
+
+    const reg = await registerGlobal({}, "9876543270", "legacy@online.test");
+    expect(reg.status).toBe(201);
+    const token = ((await reg.json()) as any).accessToken as string;
+    const post = (items: unknown[]) => app.request("/api/store/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ shopId: "shop_test", items, fulfilment: "pickup" }),
+    });
+
+    const legacy = await post([{ productId: "ptest1", qty: 1 }]);
+    expect(legacy.status).toBe(400);
+    expect(((await legacy.json()) as any).code).toBe("VALIDATION");
+    expect(await p.order.count({ where: { shopId: "shop_test" } })).toBe(0);
+    expect(Number((await p.product.findUniqueOrThrow({ where: { id: "ptest1" } })).stockQuantity)).toBe(100);
+    expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(100);
+
+    const ok = await post([{ shopProductId: "sp1", qty: 2 }]);
+    expect(ok.status).toBe(201);
+    const order = ((await ok.json()) as any).order;
+    expect(order.items[0].shopProductId).toBe("sp1");
+    expect(order.items[0].productId).toBeNull();
+    expect(await p.order.count({ where: { shopId: "shop_test" } })).toBe(1);
+    expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(98);
+    expect(Number((await p.product.findUniqueOrThrow({ where: { id: "ptest1" } })).stockQuantity)).toBe(100);
+  });
+
+  it("category listing reads MasterProduct.category, not legacy Product.category", async () => {
+    const p = testPrisma();
+    await p.masterProduct.update({ where: { id: "mp1" }, data: { category: "FromMaster" } });
+    await p.product.update({ where: { id: "ptest1" }, data: { category: "FromLegacy", isOnline: true } });
+
+    const res = await app.request("/api/store/shops/shop_test");
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.categories).toContain("FromMaster");
+    expect(data.categories).not.toContain("FromLegacy");
+  });
+
+  it("analytics top products are keyed by shopProductId", async () => {
+    const reg = await registerGlobal({}, "9876543280", "analytics@online.test");
+    expect(reg.status).toBe(201);
+    const token = ((await reg.json()) as any).accessToken as string;
+    const created = await app.request("/api/store/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 1 }], fulfilment: "pickup" }),
+    });
+    expect(created.status).toBe(201);
+
+    const staff = await login(app, "staff@test.local", "staffpass1");
+    const summary = await app.request("/api/analytics/summary?preset=7d", { headers: authHeaders(staff) });
+    expect(summary.status).toBe(200);
+    const data = (await summary.json()) as any;
+    expect(data.topProducts.length).toBe(1);
+    expect(data.topProducts[0].shopProductId).toBe("sp1");
+    expect(data.topProducts[0].productId).toBeUndefined();
+  });
 });
