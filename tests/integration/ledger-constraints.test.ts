@@ -80,15 +80,11 @@ describe("db constraints + health", () => {
     ).rejects.toThrow();
   });
 
-  it("active-only barcode allows reuse after soft-delete", async () => {
-    const token = await login(app, "owner@test.local", "ownerpass1");
-    const mk = (name: string) => ({ name, category: "T", is_loose: false, price: 5, costPrice: 3, barcode: "REUSEME1" });
-    const r1 = await app.request("/api/products", { method: "POST", headers: authHeaders(token), body: JSON.stringify(mk("A")) });
-    expect(r1.status).toBe(201);
-    const id = (((await r1.json()) as any).product as any).id;
-    await app.request(`/api/products/${id}`, { method: "DELETE", headers: authHeaders(token) });
-    const r2 = await app.request("/api/products", { method: "POST", headers: authHeaders(token), body: JSON.stringify(mk("B")) });
-    expect(r2.status).toBe(201);
+  it("master barcode is globally unique", async () => {
+    const p = testPrisma();
+    const mk = (id: string) => ({ id, name: `Master ${id}`, category: "T", barcode: "UNIQUEBARCODE1" });
+    await expect(p.masterProduct.create({ data: mk("mp_unique_1") })).resolves.toBeTruthy();
+    await expect(p.masterProduct.create({ data: mk("mp_unique_2") })).rejects.toThrow();
   });
 
   it("health reports connected", async () => {

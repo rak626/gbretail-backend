@@ -142,7 +142,7 @@ describe("storefront (global online identity on core backend)", () => {
 
     const item = order.items[0];
     expect(item.shopProductId).toBe("sp1");
-    expect(item.productId).toBeNull();
+    expect(item.productId).toBeUndefined();
     expect(Number(item.costPrice)).toBe(70);
 
     // Shared inventory lives on the ShopProduct row
@@ -249,7 +249,7 @@ describe("storefront (global online identity on core backend)", () => {
     expect(((await mine.json()) as any).order.status).toBe("cancelled");
 
     // Stock restored by cancel
-    const prod = await testPrisma().product.findUnique({ where: { id: "ptest1" } });
+    const prod = await testPrisma().shopProduct.findUnique({ where: { id: "sp1" } });
     expect(Number((prod as any).stockQuantity)).toBe(100);
 
     // Staff confirms another fresh order through the status flow
@@ -268,11 +268,9 @@ describe("storefront (global online identity on core backend)", () => {
     expect(st.status).toBe(200);
   });
 
-  it("rejects a legacy productId-only line; shopProductId-only checkout decrements ShopProduct", async () => {
+  it("rejects an unknown/legacy-style productId line; shopProductId-only checkout decrements ShopProduct", async () => {
     const p = testPrisma();
-    // Make the legacy Product online so the old fallback would happily bill it.
-    await p.product.update({ where: { id: "ptest1" }, data: { isOnline: true, onlinePrice: 90 } });
-
+    // "ptest1" no longer exists: a legacy-only cart has no row to resolve.
     const reg = await registerGlobal({}, "9876543270", "legacy@online.test");
     expect(reg.status).toBe(201);
     const token = ((await reg.json()) as any).accessToken as string;
@@ -286,29 +284,28 @@ describe("storefront (global online identity on core backend)", () => {
     expect(legacy.status).toBe(400);
     expect(((await legacy.json()) as any).code).toBe("VALIDATION");
     expect(await p.order.count({ where: { shopId: "shop_test" } })).toBe(0);
-    expect(Number((await p.product.findUniqueOrThrow({ where: { id: "ptest1" } })).stockQuantity)).toBe(100);
     expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(100);
 
     const ok = await post([{ shopProductId: "sp1", qty: 2 }]);
     expect(ok.status).toBe(201);
     const order = ((await ok.json()) as any).order;
     expect(order.items[0].shopProductId).toBe("sp1");
-    expect(order.items[0].productId).toBeNull();
+    expect(order.items[0].productId).toBeUndefined();
     expect(await p.order.count({ where: { shopId: "shop_test" } })).toBe(1);
     expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(98);
-    expect(Number((await p.product.findUniqueOrThrow({ where: { id: "ptest1" } })).stockQuantity)).toBe(100);
   });
 
-  it("category listing reads MasterProduct.category, not legacy Product.category", async () => {
+  it("category listing advertises only online ShopProduct categories from MasterProduct", async () => {
     const p = testPrisma();
     await p.masterProduct.update({ where: { id: "mp1" }, data: { category: "FromMaster" } });
-    await p.product.update({ where: { id: "ptest1" }, data: { category: "FromLegacy", isOnline: true } });
+    // sp2 stays offline, so its master category must not be advertised.
+    await p.masterProduct.update({ where: { id: "mp2" }, data: { category: "OfflineOnly" } });
 
     const res = await app.request("/api/store/shops/shop_test");
     expect(res.status).toBe(200);
     const data = (await res.json()) as any;
     expect(data.categories).toContain("FromMaster");
-    expect(data.categories).not.toContain("FromLegacy");
+    expect(data.categories).not.toContain("OfflineOnly");
   });
 
   it("analytics top products are keyed by shopProductId", async () => {

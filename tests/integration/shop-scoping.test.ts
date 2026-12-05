@@ -17,11 +17,14 @@ beforeEach(async () => {
 
 describe("shop scoping", () => {
   it("staff ?shopId=evil is ignored (still own shop)", async () => {
+    const staffUser = await testPrisma().user.findFirstOrThrow({ where: { email: "staff@test.local" } });
+    await testPrisma().user.update({ where: { id: staffUser.id }, data: { canManageInventory: true } });
     const token = await login(app, "staff@test.local", "staffpass1");
-    const res = await app.request("/api/products?shopId=other-shop&limit=5", { headers: authHeaders(token) });
+    const res = await app.request("/api/shop-products?shopId=other-shop&limit=5", { headers: authHeaders(token) });
     expect(res.status).toBe(200);
     const data = (await res.json()) as any;
-    for (const p of data.products) expect(p.shopId).toBe("shop_test");
+    expect(data.shopProducts.length).toBeGreaterThan(0);
+    for (const p of data.shopProducts) expect(p.shopId).toBe("shop_test");
   });
 
   it("staff cannot read another shop's order", async () => {
@@ -56,10 +59,10 @@ describe("shop scoping", () => {
       data: { email: "super2@test.local", name: "S", passwordHash: await hashPassword("superpass1"), role: "SUPER_ADMIN" as any, shopId: null },
     });
     const superToken = await login(app, "super2@test.local", "superpass1");
-    const res = await app.request("/api/products?limit=2", {
+    const res = await app.request("/api/shop-products?limit=2", {
       headers: { ...authHeaders(superToken), "x-shop-id": "shop_test" },
     });
     expect(res.status).toBe(200);
-    expect(((await res.json()) as any).products.length).toBeGreaterThan(0);
+    expect(((await res.json()) as any).shopProducts.length).toBeGreaterThan(0);
   });
 });

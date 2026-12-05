@@ -15,8 +15,8 @@ shopProducts.use("*", requireAuth as any);
 
 type ShopProductWithMaster = Prisma.ShopProductGetPayload<{ include: { masterProduct: true } }>;
 
-// Batch create and PATCH share the validator used by the legacy /api/products/batches
-// routes (deleted in a later task), so both paths enforce the same field rules.
+// Batch create and PATCH share the validator formerly used by the retired
+// /api/products/batches routes, so both paths enforce the same field rules.
 type ValidBatchInput = ReturnType<typeof validateBatchInput>;
 const BATCH_FIELDS = ["batchNo", "expiryDate", "mrp", "costPrice", "quantity"] as const;
 

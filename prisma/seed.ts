@@ -106,7 +106,7 @@ async function seedShop(shopIndex: number, code: string, name: string, city: str
 
   console.log(`[SEED] Shop ${shopIndex} counters: ${counter1.name}, ${counter2.name}`);
 
-  // Seed products with batches for this shop
+  // Seed the master catalog, then each shop's listing and batches.
   let onlineCount = 0;
   for (const p of products) {
     const sell = (p as any).price ?? (p as any).rate_per_kg ?? 0;
@@ -117,43 +117,41 @@ async function seedShop(shopIndex: number, code: string, name: string, city: str
     const onlinePrice = makeOnline ? Math.round(sell * 1.1 * 100) / 100 : null;
     if (makeOnline) onlineCount++;
 
-    const product = await prisma.product.upsert({
+    const barcode = (p as any).barcode ? `${(p as any).barcode}${shopIndex}` : null;
+    const masterData = {
+      name: p.name,
+      category: (p as any).category,
+      barcode,
+      is_loose: (p as any).is_loose,
+      ratePerKg: (p as any).rate_per_kg ?? null,
+      unit,
+      basePrice: (p as any).price ?? (p as any).rate_per_kg ?? null,
+      preset_weights: (p as any).preset_weights ?? [],
+      preset_prices: (p as any).preset_prices ?? [],
+      deletedAt: null,
+    };
+    const master = await prisma.masterProduct.upsert({
+      where: { id: `m${shopIndex}_${p.id}` },
+      update: masterData,
+      create: { id: `m${shopIndex}_${p.id}`, ...masterData },
+    });
+
+    const listingData = {
+      shopId: shop.id,
+      masterProductId: master.id,
+      shopPrice: (p as any).price ?? (p as any).rate_per_kg ?? null,
+      shopRatePerKg: (p as any).rate_per_kg ?? null,
+      costPrice: (p as any).costPrice ?? cost,
+      lowStockThreshold,
+      shopBarcode: barcode,
+      deletedAt: null,
+      isOnline: makeOnline,
+      onlinePrice,
+    };
+    const product = await prisma.shopProduct.upsert({
       where: { id: `p${shopIndex}_${p.id}` },
-      update: {
-        shopId: shop.id,
-        name: p.name,
-        is_loose: (p as any).is_loose,
-        rate_per_kg: (p as any).rate_per_kg ?? null,
-        barcode: (p as any).barcode ? `${(p as any).barcode}${shopIndex}` : null,
-        price: (p as any).price ?? null,
-        costPrice: (p as any).costPrice ?? cost,
-        category: (p as any).category,
-        unit,
-        lowStockThreshold,
-        preset_weights: (p as any).preset_weights ?? [],
-        preset_prices: (p as any).preset_prices ?? [],
-        deletedAt: null,
-        isOnline: makeOnline,
-        onlinePrice,
-      },
-      create: {
-        id: `p${shopIndex}_${p.id}`,
-        shopId: shop.id,
-        name: p.name,
-        is_loose: (p as any).is_loose,
-        rate_per_kg: (p as any).rate_per_kg ?? null,
-        barcode: (p as any).barcode ? `${(p as any).barcode}${shopIndex}` : null,
-        price: (p as any).price ?? null,
-        costPrice: (p as any).costPrice ?? cost,
-        category: (p as any).category,
-        unit,
-        lowStockThreshold,
-        preset_weights: (p as any).preset_weights ?? [],
-        preset_prices: (p as any).preset_prices ?? [],
-        stockQuantity: 100,
-        isOnline: makeOnline,
-        onlinePrice,
-      },
+      update: listingData,
+      create: { id: `p${shopIndex}_${p.id}`, ...listingData, stockQuantity: 100 },
     });
 
     // Create 2 batches per product with staggered expiry dates
@@ -161,13 +159,12 @@ async function seedShop(shopIndex: number, code: string, name: string, city: str
     const soon = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000); // 5 days
     const later = new Date(Date.now() + 45 * 24 * 60 * 60 * 1000); // 45 days
 
-    await prisma.productBatch.upsert({
+    await prisma.shopProductBatch.upsert({
       where: { id: `batch_${shopIndex}_${p.id}_a` },
       update: { batchNo: `BATCH-A-${shopIndex}`, expiryDate: soon, mrp: sell, costPrice: cost, quantity: 50, receivedAt: now },
       create: {
         id: `batch_${shopIndex}_${p.id}_a`,
-        productId: product.id,
-        shopId: shop.id,
+        shopProductId: product.id,
         batchNo: `BATCH-A-${shopIndex}`,
         expiryDate: soon,
         mrp: sell,
@@ -176,13 +173,12 @@ async function seedShop(shopIndex: number, code: string, name: string, city: str
         receivedAt: now,
       },
     });
-    await prisma.productBatch.upsert({
+    await prisma.shopProductBatch.upsert({
       where: { id: `batch_${shopIndex}_${p.id}_b` },
       update: { batchNo: `BATCH-B-${shopIndex}`, expiryDate: later, mrp: sell, costPrice: cost, quantity: 50, receivedAt: now },
       create: {
         id: `batch_${shopIndex}_${p.id}_b`,
-        productId: product.id,
-        shopId: shop.id,
+        shopProductId: product.id,
         batchNo: `BATCH-B-${shopIndex}`,
         expiryDate: later,
         mrp: sell,

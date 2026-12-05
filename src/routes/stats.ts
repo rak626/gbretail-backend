@@ -25,13 +25,32 @@ stats.get("/", async (c) => {
       prisma.order.count({ where: { deletedAt: null, ...shopFilter } as any }),
       prisma.order.aggregate({ where: { deletedAt: null, ...shopFilter } as any, _sum: { total: true } }),
       prisma.customer.count({ where: { deletedAt: null, ...shopFilter } }),
-      prisma.product.findMany({ where: { deletedAt: null, ...(shopId ? { shopId } : {}) } as any, select: { id: true, name: true, stockQuantity: true, lowStockThreshold: true, unit: true, shopId: true }, orderBy: { stockQuantity: "asc" }, take: 100 }),
+      prisma.shopProduct.findMany({
+        where: { deletedAt: null, isEnabled: true, ...(shopId ? { shopId } : {}) } as any,
+        select: {
+          id: true, shopId: true, stockQuantity: true, lowStockThreshold: true,
+          masterProduct: { select: { name: true, unit: true } },
+        },
+        orderBy: { stockQuantity: "asc" },
+        take: 100,
+      }),
     ]);
 
     // Per-product low-stock: warn when stockQuantity <= that product's own threshold
-    const lowStock = (stockCandidates as Array<{ id: string; name: string; stockQuantity: unknown; lowStockThreshold: unknown; unit: string; shopId: string }>)
+    const lowStock = (stockCandidates as Array<{
+      id: string; shopId: string; stockQuantity: unknown; lowStockThreshold: unknown;
+      masterProduct: { name: string; unit: string } | null;
+    }>)
       .filter((p) => dec(p.stockQuantity) <= dec(p.lowStockThreshold ?? 10))
-      .slice(0, 5);
+      .slice(0, 5)
+      .map((p) => ({
+        id: p.id,
+        name: p.masterProduct?.name ?? p.id,
+        stockQuantity: p.stockQuantity,
+        lowStockThreshold: p.lowStockThreshold,
+        unit: p.masterProduct?.unit ?? "pcs",
+        shopId: p.shopId,
+      }));
 
     const todayRevenue = round2(todayOrders.reduce((s: number, o) => s + dec((o as any).total), 0));
     const todayByPayment: Record<string, number> = {};

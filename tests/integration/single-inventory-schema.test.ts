@@ -116,8 +116,10 @@ afterAll(async () => {
 });
 
 describe("single inventory path schema", () => {
-  it("supports per-shop stock alerts and loose-rate fields", async () => {
+  it("supports per-shop stock alerts and loose-rate fields and no legacy models", async () => {
     const p = testPrisma();
+    expect((p as unknown as Record<string, unknown>).product).toBeUndefined();
+    expect((p as unknown as Record<string, unknown>).stockTransfer).toBeUndefined();
     const alert = await p.stockAlert.create({
       data: {
         shopId: seed.shopId,

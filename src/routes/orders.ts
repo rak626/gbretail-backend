@@ -526,10 +526,8 @@ orders.post("/", async (c) => {
               const alloc = spid ? itemAllocations.get(spid) : null;
               const shopProd = spid ? shopProdMap.get(spid) : null;
               return {
-                productId: null,
                 shopProductId: spid,
                 shopProductBatchId: alloc?.batchId ?? null,
-                batchId: null,
                 name: String(it.name),
                 price: round2(Number(it.price)),
                 unit: String(it.unit ?? "pcs"),

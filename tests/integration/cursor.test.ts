@@ -46,13 +46,6 @@ describe("cursor pagination", () => {
       expect(res.status).toBe(400);
     }
   });
-
-  it("products stock=low refuses cursor mode", async () => {
-    const token = await login(app, "owner@test.local", "ownerpass1");
-    const res = await app.request("/api/products?stock=low&cursor=abc", { headers: authHeaders(token) });
-    // invalid cursor decodes first OR unsupported-mode — either way 400
-    expect(res.status).toBe(400);
-  });
 });
 
 async function cursorOf(_order: any): Promise<string> {

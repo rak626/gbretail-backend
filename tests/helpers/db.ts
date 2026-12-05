@@ -31,7 +31,7 @@ export async function closeTestPrisma(): Promise<void> {
 export async function truncateAll(): Promise<void> {
   const p = testPrisma();
   await p.$executeRawUnsafe(
-    `TRUNCATE "Session","StockAlertAcknowledgement","StockAlert","LedgerEntry","OrderItem","Order","Customer","OnlineUser","ProductBatch","StockTransferItem","StockTransfer","Product","ShopProduct","ShopProductBatch","MasterProduct","ShopOrderSeq","Counter","User","Shop" RESTART IDENTITY CASCADE`
+    `TRUNCATE "Session","StockAlertAcknowledgement","StockAlert","LedgerEntry","OrderItem","Order","Customer","OnlineUser","ShopProduct","ShopProductBatch","MasterProduct","ShopOrderSeq","Counter","User","Shop" RESTART IDENTITY CASCADE`
   );
 }
 
@@ -40,8 +40,6 @@ export type Seed = {
   ownerId: string;
   staffId: string;
   counterId: string;
-  // Legacy IDs remain seeded while /api/products still exists (removed in Task 10).
-  productIds: string[];
   masterProductIds: string[];
   shopProductIds: string[];
 };
@@ -62,21 +60,7 @@ export async function seedShop(): Promise<Seed> {
   // One master catalog entry per product, with per-shop stock and pricing.
   const masterProductIds = ["mp1", "mp2", "mp3"];
   const shopProductIds = ["sp1", "sp2", "sp3"];
-  const productIds = ["ptest1", "ptest2", "ptest3"];
   for (const [index, name] of ["Test Prod 1", "Test Prod 2", "Test Prod 3"].entries()) {
-    // Legacy rows stay seeded until Task 10 deletes /api/products.
-    await p.product.create({
-      data: {
-        id: productIds[index]!,
-        shopId: shop.id,
-        name,
-        category: "Test",
-        price: [100, 50, 25][index]!,
-        costPrice: [70, 35, 17.5][index]!,
-        stockQuantity: 100,
-        lowStockThreshold: 5,
-      },
-    });
     await p.masterProduct.create({
       data: {
         id: masterProductIds[index]!,
@@ -109,7 +93,6 @@ export async function seedShop(): Promise<Seed> {
     ownerId: owner.id,
     staffId: staff.id,
     counterId: counter.id,
-    productIds,
     masterProductIds,
     shopProductIds,
   };

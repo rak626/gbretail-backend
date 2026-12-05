@@ -339,13 +339,7 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
 
     // Resolve prices/availability server-side from the ShopProduct catalog —
     // the same rows the storefront listing serves.
-    const { lines, gross } = await resolveCheckoutLines(items, shopId);
-    // The resolver's return type still models a legacy line; the guard above
-    // rejects legacy-only carts, so narrow to shop lines before any write.
-    const shopLines = lines.map((l) => {
-      if (l.kind !== "shop") throw new AppError(400, "Legacy productId is not supported", "VALIDATION");
-      return l;
-    });
+    const { lines: shopLines, gross } = await resolveCheckoutLines(items, shopId);
     // Delivery fee / minimums from shop online config
     let deliveryFee = 0;
     if (fulfilment === "delivery") {
@@ -398,7 +392,7 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
           ...(idemKey ? { idempotencyKey: idemKey, idempotencyFingerprint: orderFingerprint } : {}),
           items: {
             create: shopLines.map((l) => ({
-              productId: null, shopProductId: l.sp.id, name: l.mp.name, price: l.unitPrice,
+              shopProductId: l.sp.id, name: l.mp.name, price: l.unitPrice,
               unit: l.mp.unit ?? "pcs",
               quantity: l.mp.is_loose ? null : l.qty, weight: l.mp.is_loose ? l.qty : null,
               lineTotal: l.lineTotal, isCustom: false, costPrice: dec(l.sp.costPrice), category: l.mp.category ?? null,
