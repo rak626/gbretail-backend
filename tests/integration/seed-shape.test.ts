@@ -46,12 +46,29 @@ describe("seed data shape", () => {
 
   it("reseeds one shared master per product with per-shop listings and batches", async () => {
     await truncateAll();
+    const p = testPrisma();
+    // Old per-shop-master shape: a stale master still has a live listing. One
+    // reseed must reassign that listing and then remove the orphaned master.
+    await p.shop.create({ data: { id: "shop_stale", code: "GB-STALE-1", name: "Stale Shop" } });
+    await p.masterProduct.create({
+      data: { id: "m1_p1", name: "Old Sugar", category: "Test", barcode: "stale-demo-barcode", unit: "kg" },
+    });
+    await p.shopProduct.create({
+      data: {
+        id: "p1_p1",
+        shopId: "shop_stale",
+        masterProductId: "m1_p1",
+        shopPrice: 40,
+        costPrice: 31.2,
+        stockQuantity: 100,
+        lowStockThreshold: 5,
+      },
+    });
     await run("npm", ["run", "db:seed"], {
       cwd: backendDir,
       env: { ...process.env, DATABASE_URL: testDatabaseUrl() },
     });
 
-    const p = testPrisma();
     const masters = await p.masterProduct.findMany();
     expect(masters).toHaveLength(products.length);
     for (const product of products) {
@@ -63,6 +80,7 @@ describe("seed data shape", () => {
       expect(master!.basePrice?.toString() ?? null).toBe(product.price?.toString() ?? null);
     }
 
+    expect(await p.masterProduct.findUnique({ where: { id: "m1_p1" } })).toBeNull();
     const listings = await p.shopProduct.findMany({ include: { masterProduct: true, batches: true } });
     expect(listings).toHaveLength(products.length * 3);
     expect(new Set(listings.map((row) => row.masterProductId)).size).toBe(products.length);

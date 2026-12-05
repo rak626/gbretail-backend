@@ -50,7 +50,7 @@ async function upsertUserByEmail(data: {
   return prisma.user.create({ data: { ...data, isActive: true } });
 }
 
-/** One catalog shared by every shop: identity and preset data only, no prices/stock. */
+/** Shared catalog: global identity, presets and suggested defaults only — no per-shop prices, stock or overrides. */
 async function seedMasterCatalog() {
   for (const p of products) {
     const masterData = {
@@ -74,14 +74,7 @@ async function seedMasterCatalog() {
       create: { id: `m_${p.id}`, ...masterData },
     });
   }
-
-  // Drop the per-shop demo masters an older seed may have left behind (Task 10
-  // shape). They are demo rows, and only those with no shop listing are removed.
-  const obsoleteIds = products.flatMap((p) => [1, 2, 3].map((shopIndex) => `m${shopIndex}_${p.id}`));
-  const removed = await prisma.masterProduct.deleteMany({
-    where: { id: { in: obsoleteIds }, shopProducts: { none: {} } },
-  });
-  console.log(`[SEED] Master catalog: ${products.length} shared products (removed ${removed.count} stale per-shop masters)`);
+  console.log(`[SEED] Master catalog: ${products.length} shared products`);
 }
 
 async function seedShop(shopIndex: number, code: string, name: string, city: string, address: string) {
@@ -225,6 +218,14 @@ async function main() {
   const shop1 = await seedShop(1, "GB-SHOP-1001", "Main Bazaar Shop", "Central", "Main Road, Central Market");
   const shop2 = await seedShop(2, "GB-SHOP-1002", "East End Grocery", "East", "East Street, East End");
   const shop3 = await seedShop(3, "GB-SHOP-1003", "West Side Mart", "West", "West Avenue, West Side");
+
+  // Now that every listing points at a shared master, drop the per-shop demo
+  // masters an older seed left behind. Only unused demo rows are removed.
+  const obsoleteIds = products.flatMap((p) => [1, 2, 3].map((shopIndex) => `m${shopIndex}_${p.id}`));
+  const removed = await prisma.masterProduct.deleteMany({
+    where: { id: { in: obsoleteIds }, shopProducts: { none: {} } },
+  });
+  console.log(`[SEED] Removed ${removed.count} stale per-shop master(s) from older demo seeds`);
 
   const pwSource = process.env.SEED_SUPER_PASSWORD ? "SEED_* env (custom)" : "defaults (super123/owner123/staff123)";
   console.log(`[SEED] Users: super@gbretail.local / owner1@shop.local / owner2@shop.local / owner3@shop.local / staff1@shop.local / staff2@shop.local / staff3@shop.local (pw: ${pwSource})`);
