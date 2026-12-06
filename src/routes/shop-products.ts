@@ -131,6 +131,46 @@ shopProducts.get("/", async (c) => {
   }
 });
 
+// GET /api/shop-products/meta — catalog counts and categories for the user's scope.
+// Declared before /:id so Hono never treats "meta" as a product id.
+shopProducts.get("/meta", async (c) => {
+  const user = currentUser(c);
+  const { shopId } = getShopScope(c);
+  try {
+    if (!(await canBrowseMasterCatalog(c))) {
+      return c.json({ error: "Forbidden — inventory access not granted", code: "FORBIDDEN" }, 403);
+    }
+    if (!shopId && user?.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
+
+    // Same scope as the list route: OWNER/STAFF are pinned to their JWT shop,
+    // SUPER_ADMIN sees every shop unless it opts into one with x-shop-id.
+    const where: Prisma.ShopProductWhereInput = { deletedAt: null, isEnabled: true };
+    if (user?.role !== "SUPER_ADMIN") {
+      // The no-shop check above guarantees a shop role has a JWT shopId.
+      where.shopId = shopId!;
+    } else if (shopId) {
+      where.shopId = shopId;
+    }
+    const rows = await prisma.shopProduct.findMany({
+      where,
+      select: { stockQuantity: true, lowStockThreshold: true, masterProduct: { select: { category: true } } },
+    });
+    let low = 0;
+    let out = 0;
+    for (const row of rows) {
+      // Same <= comparison as the list route's stock=low filter; Prisma cannot
+      // compare these two columns in a where clause.
+      if (dec(row.stockQuantity) <= dec(row.lowStockThreshold)) low += 1;
+      if (dec(row.stockQuantity) <= 0) out += 1;
+    }
+    const categories = [...new Set(rows.map((row) => row.masterProduct.category))].sort();
+    return c.json({ total: rows.length, low, out, categories });
+  } catch (e) {
+    const appErr = toAppError(e);
+    return c.json({ error: appErr.message, code: appErr.code }, appErr.status as 400 | 404 | 409 | 500 | 503);
+  }
+});
+
 // GET /api/shop-products/master/:masterProductId — see all shops carrying a master product (SUPER_ADMIN)
 shopProducts.get("/master/:masterProductId", async (c) => {
   const user = currentUser(c);

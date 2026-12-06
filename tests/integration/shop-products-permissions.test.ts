@@ -348,4 +348,81 @@ describe("shop-product permissions, low stock and stock delta", () => {
       expect(res.status, `${method} ${path}`).toBe(403);
     }
   });
+
+  it("GET /meta reports exact scoped totals, low/out counts and sorted categories", async () => {
+    const p = testPrisma();
+    await p.shopProduct.update({ where: { id: "sp1" }, data: { stockQuantity: 3 } }); // below threshold 5
+    await p.shopProduct.update({ where: { id: "sp2" }, data: { stockQuantity: 0 } }); // out of stock
+    await p.masterProduct.update({ where: { id: "mp1" }, data: { category: "Snacks" } });
+    await p.masterProduct.update({ where: { id: "mp2" }, data: { category: "Beverages" } });
+    // Disabled and soft-deleted rows must not affect counts or categories.
+    await p.masterProduct.create({
+      data: { id: "mp_disabled", name: "Disabled", category: "AAA Disabled", unit: "pcs", isActive: true },
+    });
+    await p.shopProduct.create({
+      data: {
+        id: "sp_disabled",
+        shopId: seed.shopId,
+        masterProductId: "mp_disabled",
+        isEnabled: false,
+        stockQuantity: 0,
+        lowStockThreshold: 5,
+        costPrice: 1,
+      },
+    });
+    await p.masterProduct.create({
+      data: { id: "mp_deleted", name: "Deleted", category: "ZZZ Deleted", unit: "pcs", isActive: true },
+    });
+    await p.shopProduct.create({
+      data: {
+        id: "sp_deleted",
+        shopId: seed.shopId,
+        masterProductId: "mp_deleted",
+        isEnabled: true,
+        stockQuantity: 0,
+        lowStockThreshold: 5,
+        costPrice: 1,
+        deletedAt: new Date(),
+      },
+    });
+
+    const res = await app.request("/api/shop-products/meta", { headers: authHeaders(await tokenFor("owner@test.local")) });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(["categories", "low", "out", "total"]);
+    expect(body).toEqual({ total: 3, low: 2, out: 1, categories: ["Beverages", "Snacks", "Test"] });
+  });
+
+  it("GET /meta requires inventory access and stays inside the JWT shop", async () => {
+    const denied = await app.request("/api/shop-products/meta", { headers: authHeaders(await tokenFor("staff@test.local")) });
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as { code: string }).code).toBe("FORBIDDEN");
+
+    await testPrisma().user.update({ where: { id: seed.staffId }, data: { canManageInventory: true } });
+    const h = authHeaders(await tokenFor("staff@test.local"));
+    const ok = await app.request("/api/shop-products/meta", { headers: h });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ total: 3, low: 0, out: 0, categories: ["Test"] });
+
+    // A query-string shopId must never widen the shop scope.
+    const p = testPrisma();
+    await p.shop.create({ data: { id: "shop_other", code: "GB-OTHER", name: "Other Shop" } });
+    await p.masterProduct.create({
+      data: { id: "mp_other", name: "Other Prod", category: "Other", unit: "pcs", isActive: true },
+    });
+    await p.shopProduct.create({
+      data: {
+        id: "sp_other",
+        shopId: "shop_other",
+        masterProductId: "mp_other",
+        isEnabled: true,
+        stockQuantity: 0,
+        lowStockThreshold: 5,
+        costPrice: 1,
+      },
+    });
+    const widened = await app.request("/api/shop-products/meta?shopId=shop_other", { headers: h });
+    expect(widened.status).toBe(200);
+    expect(await widened.json()).toEqual({ total: 3, low: 0, out: 0, categories: ["Test"] });
+  });
 });
