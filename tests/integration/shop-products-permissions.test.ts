@@ -32,6 +32,7 @@ beforeEach(async () => {
 type ApiProduct = {
   id: string;
   shopId: string;
+  masterProductId: string;
   isEnabled: boolean;
   isOnline: boolean;
   shopPrice: number | string | null;
@@ -119,14 +120,123 @@ describe("shop-product permissions, low stock and stock delta", () => {
       expect(res.status, `PATCH ${field}`).toBe(403);
       expect(((await res.json()) as { code: string }).code).toBe("FORBIDDEN");
     }
-    expect(
-      (await app.request("/api/shop-products", {
-        method: "POST",
-        headers: h,
-        body: JSON.stringify({ masterProductId: "mp1" }),
-      })).status,
-    ).toBe(403);
     expect((await app.request("/api/shop-products/sp1", { method: "DELETE", headers: h })).status).toBe(403);
+  });
+
+  it("lets a permitted staff member enable a master product with safe defaults and no costPrice", async () => {
+    await testPrisma().user.update({ where: { id: seed.staffId }, data: { canManageInventory: true } });
+    await testPrisma().masterProduct.create({
+      data: { id: "mp_staff", name: "Staff Prod", category: "Test", unit: "pcs", basePrice: 75, isActive: true },
+    });
+    const res = await app.request("/api/shop-products", {
+      method: "POST",
+      headers: authHeaders(await tokenFor("staff@test.local")),
+      body: JSON.stringify({ masterProductId: "mp_staff" }),
+    });
+    expect(res.status).toBe(201);
+    const created = ((await res.json()) as OneBody).shopProduct;
+    expect(created).toMatchObject({
+      shopId: seed.shopId,
+      masterProductId: "mp_staff",
+      isEnabled: true,
+      shopPrice: null,
+      shopBarcode: null,
+      isOnline: false,
+      onlinePrice: null,
+    });
+    expect(Number(created.stockQuantity)).toBe(0);
+    expect(Number(created.lowStockThreshold)).toBe(10);
+    expect(created).not.toHaveProperty("costPrice");
+
+    const row = await testPrisma().shopProduct.findUniqueOrThrow({ where: { id: created.id } });
+    expect(row.shopId).toBe(seed.shopId);
+    expect(Number(row.costPrice)).toBe(75);
+    expect(row.shopPrice).toBeNull();
+    expect(Number(row.stockQuantity)).toBe(0);
+    expect(Number(row.lowStockThreshold)).toBe(10);
+    expect(row.shopBarcode).toBeNull();
+    expect(row.isOnline).toBe(false);
+    expect(row.onlinePrice).toBeNull();
+  });
+
+  it("ignores owner-only fields in a permitted staff member's create body", async () => {
+    await testPrisma().user.update({ where: { id: seed.staffId }, data: { canManageInventory: true } });
+    await testPrisma().masterProduct.create({
+      data: { id: "mp_staff_full", name: "Staff Full Prod", category: "Test", unit: "pcs", basePrice: 40, isActive: true },
+    });
+    const res = await app.request("/api/shop-products", {
+      method: "POST",
+      headers: authHeaders(await tokenFor("staff@test.local")),
+      body: JSON.stringify({
+        masterProductId: "mp_staff_full",
+        shopPrice: 999,
+        costPrice: 1,
+        stockQuantity: 500,
+        lowStockThreshold: 499,
+        shopBarcode: "STAFF-CHOSEN",
+        isOnline: true,
+        onlinePrice: 888,
+      }),
+    });
+    expect(res.status).toBe(201);
+    const created = ((await res.json()) as OneBody).shopProduct;
+    expect(created).not.toHaveProperty("costPrice");
+    expect(created.shopPrice).toBeNull();
+    expect(created.shopBarcode).toBeNull();
+    expect(created.isOnline).toBe(false);
+    expect(created.onlinePrice).toBeNull();
+
+    const row = await testPrisma().shopProduct.findUniqueOrThrow({ where: { id: created.id } });
+    expect(row.shopId).toBe(seed.shopId);
+    expect(row.masterProductId).toBe("mp_staff_full");
+    expect(row.isEnabled).toBe(true);
+    expect(row.shopPrice).toBeNull();
+    expect(Number(row.costPrice)).toBe(40);
+    expect(Number(row.stockQuantity)).toBe(0);
+    expect(Number(row.lowStockThreshold)).toBe(10);
+    expect(row.shopBarcode).toBeNull();
+    expect(row.isOnline).toBe(false);
+    expect(row.onlinePrice).toBeNull();
+  });
+
+  it("still denies unpermitted staff while the owner keeps every create field", async () => {
+    await testPrisma().masterProduct.create({
+      data: { id: "mp_create_roles", name: "Role Prod", category: "Test", unit: "pcs", basePrice: 60, isActive: true },
+    });
+    const denied = await app.request("/api/shop-products", {
+      method: "POST",
+      headers: authHeaders(await tokenFor("staff@test.local")),
+      body: JSON.stringify({ masterProductId: "mp_create_roles" }),
+    });
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as { code: string }).code).toBe("FORBIDDEN");
+    expect(await testPrisma().shopProduct.count({ where: { masterProductId: "mp_create_roles" } })).toBe(0);
+
+    const createdRes = await app.request("/api/shop-products", {
+      method: "POST",
+      headers: authHeaders(await tokenFor("owner@test.local")),
+      body: JSON.stringify({
+        masterProductId: "mp_create_roles",
+        shopPrice: 99,
+        costPrice: 55,
+        stockQuantity: 9,
+        lowStockThreshold: 3,
+        shopBarcode: "OWNER-NEW",
+        isOnline: true,
+        onlinePrice: 88,
+      }),
+    });
+    expect(createdRes.status).toBe(201);
+    const created = ((await createdRes.json()) as OneBody).shopProduct;
+    expect(created.shopId).toBe(seed.shopId);
+    expect(created).toHaveProperty("costPrice");
+    expect(Number(created.shopPrice)).toBe(99);
+    expect(Number(created.costPrice)).toBe(55);
+    expect(Number(created.stockQuantity)).toBe(9);
+    expect(Number(created.lowStockThreshold)).toBe(3);
+    expect(created.shopBarcode).toBe("OWNER-NEW");
+    expect(created.isOnline).toBe(true);
+    expect(Number(created.onlinePrice)).toBe(88);
   });
 
   it("lets the owner set every field, create and soft-delete", async () => {

@@ -603,15 +603,20 @@ shopProducts.delete("/:id", requireShopManage, async (c) => {
   }
 });
 
-// POST /api/shop-products — enable a master product at this shop (owner only)
-shopProducts.post("/", requireShopManage, async (c) => {
+// POST /api/shop-products — enable a master product at this shop.
+// Owner or permitted staff (requireInventoryWrite). A staff member may only
+// choose the master product; owner-owned fields are IGNORED rather than
+// rejected so a shared client body still works and safe defaults are written.
+// This mirrors the role matrix: only the owner may set price, cost, threshold,
+// opening stock, barcode or online flags, and SUPER_ADMIN never writes stock.
+shopProducts.post("/", requireInventoryWrite, async (c) => {
   const user = currentUser(c);
   const { shopId } = getShopScope(c);
   try {
     if (!shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
 
     const body = (await c.req.json()) as Record<string, unknown>;
-    const { masterProductId, shopPrice, costPrice, stockQuantity, lowStockThreshold, shopBarcode, isOnline, onlinePrice } = body;
+    const { masterProductId } = body;
 
     if (!masterProductId) return c.json({ error: "masterProductId required", code: "VALIDATION" }, 400);
 
@@ -620,31 +625,43 @@ shopProducts.post("/", requireShopManage, async (c) => {
     });
     if (!master || master.deletedAt || !master.isActive) return c.json({ error: "Master product not found or inactive", code: "NOT_FOUND" }, 404);
 
-    // Check if already enabled at this shop
+    // Check if already enabled at this shop. The staff-facing 409 still goes
+    // through forViewer so an already-enabled row cannot leak its cost price.
     const existing = await prisma.shopProduct.findFirst({ where: { shopId: shopId!, masterProductId: String(masterProductId), deletedAt: null } });
-    if (existing) return c.json({ error: "Product already enabled at this shop", code: "ALREADY_ENABLED", shopProduct: existing }, 409);
+    if (existing) return c.json({ error: "Product already enabled at this shop", code: "ALREADY_ENABLED", shopProduct: forViewer(existing, user) }, 409);
 
+    // Owner-independent defaults. Staff bodies never override these; only the
+    // owner branch below may, so staff cannot seed price/cost/threshold/stock
+    // or online flags when they enable a master product.
     let sp: number | null = null;
-    if (shopPrice != null && String(shopPrice).trim() !== "") {
-      sp = parseMoney(shopPrice);
-      if (isNaN(sp) || sp < 0 || sp > MAX_MONEY) return c.json({ error: "Invalid shopPrice", code: "VALIDATION" }, 400);
-    }
-    let cp: number;
-    if (costPrice != null) {
-      cp = parseMoney(costPrice);
-      if (isNaN(cp) || cp < 0 || cp > MAX_MONEY) return c.json({ error: "Invalid costPrice", code: "VALIDATION" }, 400);
-    } else {
-      cp = Number(master.basePrice ?? 0);
-    }
+    let cp: number = Number(master.basePrice ?? 0);
     let sq = 0;
-    if (stockQuantity != null) {
-      sq = Number(stockQuantity);
-      if (isNaN(sq) || sq < 0) return c.json({ error: "stockQuantity must be >=0", code: "VALIDATION" }, 400);
-    }
     let lt = 10;
-    if (lowStockThreshold != null) {
-      lt = Number(lowStockThreshold);
-      if (isNaN(lt) || lt < 0) return c.json({ error: "lowStockThreshold must be >=0", code: "VALIDATION" }, 400);
+    let barcode: string | null = null;
+    let online = false;
+    let op: number | null = null;
+
+    if (user?.role !== "STAFF") {
+      const { shopPrice, costPrice, stockQuantity, lowStockThreshold, shopBarcode, isOnline, onlinePrice } = body;
+      if (shopPrice != null && String(shopPrice).trim() !== "") {
+        sp = parseMoney(shopPrice);
+        if (isNaN(sp) || sp < 0 || sp > MAX_MONEY) return c.json({ error: "Invalid shopPrice", code: "VALIDATION" }, 400);
+      }
+      if (costPrice != null) {
+        cp = parseMoney(costPrice);
+        if (isNaN(cp) || cp < 0 || cp > MAX_MONEY) return c.json({ error: "Invalid costPrice", code: "VALIDATION" }, 400);
+      }
+      if (stockQuantity != null) {
+        sq = Number(stockQuantity);
+        if (isNaN(sq) || sq < 0) return c.json({ error: "stockQuantity must be >=0", code: "VALIDATION" }, 400);
+      }
+      if (lowStockThreshold != null) {
+        lt = Number(lowStockThreshold);
+        if (isNaN(lt) || lt < 0) return c.json({ error: "lowStockThreshold must be >=0", code: "VALIDATION" }, 400);
+      }
+      barcode = shopBarcode ? String(shopBarcode).trim() : null;
+      online = Boolean(isOnline);
+      op = onlinePrice != null && String(onlinePrice).trim() !== "" ? parseMoney(onlinePrice) : null;
     }
 
     const product = await prisma.shopProduct.create({
@@ -656,9 +673,9 @@ shopProducts.post("/", requireShopManage, async (c) => {
         costPrice: cp,
         stockQuantity: sq,
         lowStockThreshold: lt,
-        shopBarcode: shopBarcode ? String(shopBarcode).trim() : null,
-        isOnline: Boolean(isOnline),
-        onlinePrice: onlinePrice != null && String(onlinePrice).trim() !== "" ? parseMoney(onlinePrice) : null,
+        shopBarcode: barcode,
+        isOnline: online,
+        onlinePrice: op,
       },
       include: { masterProduct: true },
     });
