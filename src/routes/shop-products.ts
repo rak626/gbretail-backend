@@ -493,7 +493,7 @@ shopProducts.post("/:id/stock", requireInventoryWrite, async (c) => {
   }
 });
 
-// PATCH /api/shop-products/:id — update shop product (enable/disable, price, stock)
+// PATCH /api/shop-products/:id — update shop product (enable/disable, price, per-kg rate, stock)
 shopProducts.patch("/:id", requireInventoryWrite, async (c) => {
   const user = currentUser(c);
   const { shopId } = getShopScope(c);
@@ -504,7 +504,8 @@ shopProducts.patch("/:id", requireInventoryWrite, async (c) => {
     if (existing.shopId !== shopId) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
 
     const body = (await c.req.json()) as Record<string, unknown>;
-    // Permitted STAFF may only enable/disable; every other field is owner-owned.
+    // Permitted STAFF may only enable/disable; every other field — including
+    // shopRatePerKg — is owner-owned and rejected.
     if (user?.role === "STAFF") {
       const disallowed = Object.keys(body).filter((key) => key !== "isEnabled");
       if (disallowed.length > 0) {
@@ -522,6 +523,19 @@ shopProducts.patch("/:id", requireInventoryWrite, async (c) => {
         const p = parseMoney(body.shopPrice);
         if (isNaN(p) || p < 0 || p > MAX_MONEY) return c.json({ error: "Invalid shopPrice", code: "VALIDATION" }, 400);
         data.shopPrice = p;
+      }
+    }
+    // Owner override for loose-weight billing. Unlike shopPrice (whose null is
+    // ignored by the guard above), both null and an empty string clear this
+    // override back to the master product's rate; other values are parsed with
+    // the same money helper and range checks as shopPrice/costPrice.
+    if ("shopRatePerKg" in body) {
+      const rawRate = body.shopRatePerKg;
+      if (rawRate == null || String(rawRate).trim() === "") data.shopRatePerKg = null;
+      else {
+        const r = parseMoney(rawRate);
+        if (isNaN(r) || r < 0 || r > MAX_MONEY) return c.json({ error: "Invalid shopRatePerKg", code: "VALIDATION" }, 400);
+        data.shopRatePerKg = r;
       }
     }
     if (body.costPrice != null) {
@@ -607,8 +621,9 @@ shopProducts.delete("/:id", requireShopManage, async (c) => {
 // Owner or permitted staff (requireInventoryWrite). A staff member may only
 // choose the master product; owner-owned fields are IGNORED rather than
 // rejected so a shared client body still works and safe defaults are written.
-// This mirrors the role matrix: only the owner may set price, cost, threshold,
-// opening stock, barcode or online flags, and SUPER_ADMIN never writes stock.
+// This mirrors the role matrix: only the owner may set price, per-kg rate, cost,
+// threshold, opening stock, barcode or online flags, and SUPER_ADMIN never
+// writes stock. A staff-created row always gets shopRatePerKg: null.
 shopProducts.post("/", requireInventoryWrite, async (c) => {
   const user = currentUser(c);
   const { shopId } = getShopScope(c);
@@ -631,9 +646,10 @@ shopProducts.post("/", requireInventoryWrite, async (c) => {
     if (existing) return c.json({ error: "Product already enabled at this shop", code: "ALREADY_ENABLED", shopProduct: forViewer(existing, user) }, 409);
 
     // Owner-independent defaults. Staff bodies never override these; only the
-    // owner branch below may, so staff cannot seed price/cost/threshold/stock
-    // or online flags when they enable a master product.
+    // owner branch below may, so staff cannot seed price/rate/cost/threshold/
+    // stock or online flags when they enable a master product.
     let sp: number | null = null;
+    let rate: number | null = null;
     let cp: number = Number(master.basePrice ?? 0);
     let sq = 0;
     let lt = 10;
@@ -642,10 +658,16 @@ shopProducts.post("/", requireInventoryWrite, async (c) => {
     let op: number | null = null;
 
     if (user?.role !== "STAFF") {
-      const { shopPrice, costPrice, stockQuantity, lowStockThreshold, shopBarcode, isOnline, onlinePrice } = body;
+      const { shopPrice, shopRatePerKg, costPrice, stockQuantity, lowStockThreshold, shopBarcode, isOnline, onlinePrice } = body;
       if (shopPrice != null && String(shopPrice).trim() !== "") {
         sp = parseMoney(shopPrice);
         if (isNaN(sp) || sp < 0 || sp > MAX_MONEY) return c.json({ error: "Invalid shopPrice", code: "VALIDATION" }, 400);
+      }
+      // Empty/missing values keep the default null, so billing falls back to
+      // MasterProduct.ratePerKg. Same parsing and bounds as shopPrice/costPrice.
+      if (shopRatePerKg != null && String(shopRatePerKg).trim() !== "") {
+        rate = parseMoney(shopRatePerKg);
+        if (isNaN(rate) || rate < 0 || rate > MAX_MONEY) return c.json({ error: "Invalid shopRatePerKg", code: "VALIDATION" }, 400);
       }
       if (costPrice != null) {
         cp = parseMoney(costPrice);
@@ -670,6 +692,7 @@ shopProducts.post("/", requireInventoryWrite, async (c) => {
         masterProductId: String(masterProductId),
         isEnabled: true,
         shopPrice: sp,
+        shopRatePerKg: rate,
         costPrice: cp,
         stockQuantity: sq,
         lowStockThreshold: lt,

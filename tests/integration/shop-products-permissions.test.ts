@@ -3,6 +3,7 @@ import { Role } from "@prisma/client";
 import { authHeaders, login, testApp } from "../helpers/auth.js";
 import { closeTestPrisma, seedShop, testPrisma, truncateAll, type Seed } from "../helpers/db.js";
 import { hashPassword } from "../../src/lib/auth.js";
+import { MAX_MONEY } from "../../src/lib/money.js";
 
 let app: ReturnType<typeof testApp>;
 let seed: Seed;
@@ -36,6 +37,7 @@ type ApiProduct = {
   isEnabled: boolean;
   isOnline: boolean;
   shopPrice: number | string | null;
+  shopRatePerKg: number | string | null;
   onlinePrice: number | string | null;
   shopBarcode: string | null;
   stockQuantity: number | string;
@@ -104,6 +106,7 @@ describe("shop-product permissions, low stock and stock delta", () => {
 
     const ownerFields: Array<[string, number | boolean | string]> = [
       ["shopPrice", 1],
+      ["shopRatePerKg", 1],
       ["costPrice", 1],
       ["lowStockThreshold", 6],
       ["isOnline", true],
@@ -237,6 +240,114 @@ describe("shop-product permissions, low stock and stock delta", () => {
     expect(created.shopBarcode).toBe("OWNER-NEW");
     expect(created.isOnline).toBe(true);
     expect(Number(created.onlinePrice)).toBe(88);
+  });
+
+  it("lets the owner set a per-kg rate on create and PATCH, and clear it with null or an empty string", async () => {
+    const h = authHeaders(await tokenFor("owner@test.local"));
+    await testPrisma().masterProduct.create({
+      data: { id: "mp_rate", name: "Loose Prod", category: "Test", unit: "kg", basePrice: 80, ratePerKg: 90, isActive: true },
+    });
+
+    const create = await app.request("/api/shop-products", {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({ masterProductId: "mp_rate", shopRatePerKg: 42.5 }),
+    });
+    expect(create.status).toBe(201);
+    const created = ((await create.json()) as OneBody).shopProduct;
+    expect(Number(created.shopRatePerKg)).toBe(42.5);
+    expect(Number((await testPrisma().shopProduct.findUniqueOrThrow({ where: { id: created.id } })).shopRatePerKg)).toBe(42.5);
+
+    const patch = async (shopRatePerKg: unknown): Promise<ApiProduct> => {
+      const res = await app.request(`/api/shop-products/${created.id}`, {
+        method: "PATCH",
+        headers: h,
+        body: JSON.stringify({ shopRatePerKg }),
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as OneBody).shopProduct;
+    };
+    const persistedRate = async (): Promise<number | null> => {
+      const row = await testPrisma().shopProduct.findUniqueOrThrow({ where: { id: created.id } });
+      return row.shopRatePerKg === null ? null : Number(row.shopRatePerKg);
+    };
+
+    expect(Number((await patch("45.75")).shopRatePerKg)).toBe(45.75);
+    expect(await persistedRate()).toBe(45.75);
+    expect((await patch("")).shopRatePerKg).toBeNull();
+    expect(await persistedRate()).toBeNull();
+    expect(Number((await patch(47)).shopRatePerKg)).toBe(47);
+    expect(await persistedRate()).toBe(47);
+    expect((await patch(null)).shopRatePerKg).toBeNull();
+    expect(await persistedRate()).toBeNull();
+  });
+
+  it("rejects invalid owner per-kg rates with 400 VALIDATION on create and PATCH", async () => {
+    const h = authHeaders(await tokenFor("owner@test.local"));
+    await testPrisma().masterProduct.create({
+      data: { id: "mp_bad_rate", name: "Bad Rate Prod", category: "Test", unit: "kg", basePrice: 80, isActive: true },
+    });
+    // JSON.stringify turns a literal NaN into null, so the JSON-representable
+    // way to exercise parseMoney's NaN branch is the string "NaN".
+    const invalid: unknown[] = [-1, "NaN", "nonsense", MAX_MONEY + 1];
+    for (const shopRatePerKg of invalid) {
+      const res = await app.request("/api/shop-products", {
+        method: "POST",
+        headers: h,
+        body: JSON.stringify({ masterProductId: "mp_bad_rate", shopRatePerKg }),
+      });
+      expect(res.status, `POST rate ${String(shopRatePerKg)}`).toBe(400);
+      expect(((await res.json()) as { code: string }).code).toBe("VALIDATION");
+    }
+    expect(await testPrisma().shopProduct.count({ where: { masterProductId: "mp_bad_rate" } })).toBe(0);
+
+    await testPrisma().shopProduct.update({ where: { id: "sp1" }, data: { shopRatePerKg: 12 } });
+    for (const shopRatePerKg of invalid) {
+      const res = await app.request("/api/shop-products/sp1", {
+        method: "PATCH",
+        headers: h,
+        body: JSON.stringify({ shopRatePerKg }),
+      });
+      expect(res.status, `PATCH rate ${String(shopRatePerKg)}`).toBe(400);
+      expect(((await res.json()) as { code: string }).code).toBe("VALIDATION");
+    }
+    expect(Number((await testPrisma().shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).shopRatePerKg)).toBe(12);
+  });
+
+  it("ignores shopRatePerKg in a permitted staff member's create body", async () => {
+    await testPrisma().user.update({ where: { id: seed.staffId }, data: { canManageInventory: true } });
+    await testPrisma().masterProduct.create({
+      data: { id: "mp_staff_rate", name: "Staff Rate Prod", category: "Test", unit: "kg", basePrice: 30, ratePerKg: 20, isActive: true },
+    });
+    const res = await app.request("/api/shop-products", {
+      method: "POST",
+      headers: authHeaders(await tokenFor("staff@test.local")),
+      body: JSON.stringify({ masterProductId: "mp_staff_rate", shopRatePerKg: 99 }),
+    });
+    expect(res.status).toBe(201);
+    const created = ((await res.json()) as OneBody).shopProduct;
+    expect(created.shopRatePerKg).toBeNull();
+    expect(created).not.toHaveProperty("costPrice");
+    const row = await testPrisma().shopProduct.findUniqueOrThrow({ where: { id: created.id } });
+    expect(row.shopRatePerKg).toBeNull();
+  });
+
+  it("forbids a permitted staff member from writing shopRatePerKg", async () => {
+    await testPrisma().user.update({ where: { id: seed.staffId }, data: { canManageInventory: true } });
+    await testPrisma().shopProduct.update({ where: { id: "sp1" }, data: { shopRatePerKg: 12 } });
+    const h = authHeaders(await tokenFor("staff@test.local"));
+    for (const body of [{ shopRatePerKg: 99 }, { isEnabled: false, shopRatePerKg: 99 }]) {
+      const res = await app.request("/api/shop-products/sp1", {
+        method: "PATCH",
+        headers: h,
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { code: string }).code).toBe("FORBIDDEN");
+    }
+    const row = await testPrisma().shopProduct.findUniqueOrThrow({ where: { id: "sp1" } });
+    expect(Number(row.shopRatePerKg)).toBe(12);
+    expect(row.isEnabled).toBe(true);
   });
 
   it("lets the owner set every field, create and soft-delete", async () => {
