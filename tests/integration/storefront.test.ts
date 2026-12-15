@@ -158,6 +158,41 @@ describe("storefront (global online identity on core backend)", () => {
     expect(Number(((await p.shopProduct.findUnique({ where: { id: "sp1" } })) as any).stockQuantity)).toBe(100);
   });
 
+  it("online checkout crossing the threshold opens one alert; cancelling resolves it", async () => {
+    const p = testPrisma();
+    // sp1 starts at 6 with threshold 5, so a qty-2 sale crosses below it.
+    await p.shopProduct.update({ where: { id: "sp1" }, data: { stockQuantity: 6, lowStockThreshold: 5 } });
+    const reg = await registerGlobal({}, "9876543290", "alerts@online.test");
+    expect(reg.status).toBe(201);
+    const token = ((await reg.json()) as any).accessToken as string;
+
+    const res = await app.request("/api/store/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 2 }], fulfilment: "pickup" }),
+    });
+    expect(res.status).toBe(201);
+    const order = ((await res.json()) as any).order;
+    expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(4);
+
+    const alerts = await p.stockAlert.findMany({ where: { shopId: "shop_test", shopProductId: "sp1", resolvedAt: null } });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.nameSnapshot).toBe("Test Prod 1");
+    expect(alerts[0]!.unit).toBe("pcs");
+    expect(Number(alerts[0]!.threshold)).toBe(5);
+    expect(Number(alerts[0]!.stockQuantity)).toBe(4);
+    expect(await p.stockAlert.count()).toBe(1);
+
+    const cancel = await app.request(`/api/store/orders/${order.id}/cancel`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(cancel.status).toBe(200);
+    expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(6);
+    expect((await p.stockAlert.findUniqueOrThrow({ where: { id: alerts[0]!.id } })).resolvedAt).not.toBeNull();
+    expect(await p.stockAlert.count({ where: { shopId: "shop_test", shopProductId: "sp1", resolvedAt: null } })).toBe(0);
+  });
+
   it("one account orders from two shops; myOrders spans both", async () => {
     const p = testPrisma();
     await p.shop.create({ data: { id: "shop_two", code: "GB-TEST-2", name: "Second Shop", isOnlineEnabled: true } });

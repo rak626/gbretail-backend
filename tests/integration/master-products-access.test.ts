@@ -142,4 +142,45 @@ describe("master catalog access", () => {
     expect(createRes.status).toBe(201);
     expect(((await createRes.json()) as { masterProduct: { name: string } }).masterProduct.name).toBe("Platform Product");
   });
+
+  it("super admin can create and patch ratePerKg with basePrice-style validation", async () => {
+    const token = await login(app, "super@test.local", "superpass1");
+    const p = testPrisma();
+    const headers = authHeaders(token);
+
+    const create = await app.request("/api/master-products", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "Weighted Product", category: "Test", unit: "kg", basePrice: 100, ratePerKg: 72.5 }),
+    });
+    expect(create.status).toBe(201);
+    const created = ((await create.json()) as { masterProduct: { id: string; basePrice: number | null; ratePerKg: number | null } }).masterProduct;
+    expect(Number(created.basePrice)).toBe(100);
+    expect(Number(created.ratePerKg)).toBe(72.5);
+    expect(Number((await p.masterProduct.findUniqueOrThrow({ where: { id: created.id } })).ratePerKg)).toBe(72.5);
+
+    const patch = await app.request(`/api/master-products/${created.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ ratePerKg: 80 }),
+    });
+    expect(patch.status).toBe(200);
+    expect(Number(((await patch.json()) as { masterProduct: { ratePerKg: number | null } }).masterProduct.ratePerKg)).toBe(80);
+
+    const clear = await app.request(`/api/master-products/${created.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ ratePerKg: "" }),
+    });
+    expect(clear.status).toBe(200);
+    expect(((await clear.json()) as { masterProduct: { ratePerKg: number | null } }).masterProduct.ratePerKg).toBeNull();
+
+    const bad = await app.request(`/api/master-products/${created.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ ratePerKg: "not-a-number" }),
+    });
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { code: string }).code).toBe("VALIDATION");
+  });
 });

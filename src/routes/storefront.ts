@@ -15,6 +15,7 @@ import { round2, dec } from "../lib/money.js";
 import { toAppError, AppError } from "../lib/errors.js";
 import { getIdempotencyKey, isValidIdempotencyKey, fingerprint } from "../lib/idempotency.js";
 import { resolveCheckoutLines } from "../lib/storefront-checkout.js";
+import { recordStockTransition } from "../lib/stockAlerts.js";
 
 const store = new Hono();
 
@@ -402,8 +403,19 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
         include: { items: true },
       });
       for (const l of shopLines) {
+        const current = await tx.shopProduct.findUniqueOrThrow({
+          where: { id: l.sp.id },
+          select: { stockQuantity: true, lowStockThreshold: true },
+        });
         const res = await tx.shopProduct.updateMany({ where: { id: l.sp.id, stockQuantity: { gte: l.qty } }, data: { stockQuantity: { decrement: l.qty } } });
         if (res.count === 0) throw new AppError(409, `Out of stock: ${l.mp.name}`, "OUT_OF_STOCK");
+        await recordStockTransition(tx, {
+          shopId,
+          shopProductId: l.sp.id,
+          before: current.stockQuantity,
+          after: dec(current.stockQuantity) - l.qty,
+          threshold: current.lowStockThreshold,
+        });
       }
       const now = new Date();
       await tx.customer.update({ where: { id: posCust.id }, data: { totalSpent: { increment: total }, totalOrders: { increment: 1 }, lastOrderAt: now } });
@@ -466,7 +478,19 @@ store.post("/orders/:id/cancel", requireCustomerAuth as any, async (c) => {
         if (qty <= 0) continue;
         // One inventory path: only the ShopProduct row owns stock.
         if (it.shopProductId) {
-          await tx.shopProduct.updateMany({ where: { id: String(it.shopProductId) }, data: { stockQuantity: { increment: qty } } });
+          const spid = String(it.shopProductId);
+          const current = await tx.shopProduct.findUniqueOrThrow({
+            where: { id: spid },
+            select: { stockQuantity: true, lowStockThreshold: true },
+          });
+          await tx.shopProduct.updateMany({ where: { id: spid }, data: { stockQuantity: { increment: qty } } });
+          await recordStockTransition(tx, {
+            shopId: String(existing.shopId),
+            shopProductId: spid,
+            before: current.stockQuantity,
+            after: dec(current.stockQuantity) + qty,
+            threshold: current.lowStockThreshold,
+          });
         }
       }
       if (existing.customerId) {

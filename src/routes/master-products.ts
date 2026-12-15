@@ -96,7 +96,7 @@ masterProducts.get("/:id", async (c) => {
 masterProducts.post("/", requireMasterCatalogWrite, async (c) => {
   try {
     const body = await c.req.json();
-    const { name, category, brand, barcode, is_loose, unit, basePrice, imageUrl, preset_weights, preset_prices } = body as any;
+    const { name, category, brand, barcode, is_loose, unit, basePrice, ratePerKg, imageUrl, preset_weights, preset_prices } = body as any;
 
     if (!name || !category) {
       return c.json({ error: "name and category required", code: "VALIDATION" }, 400);
@@ -115,6 +115,11 @@ masterProducts.post("/", requireMasterCatalogWrite, async (c) => {
       bp = parseMoney(basePrice);
       if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) return c.json({ error: "Invalid basePrice", code: "VALIDATION" }, 400);
     }
+    let rp: number | null = null;
+    if (ratePerKg != null && String(ratePerKg).trim() !== "") {
+      rp = parseMoney(ratePerKg);
+      if (isNaN(rp) || rp < 0 || rp > MAX_MONEY) return c.json({ error: "Invalid ratePerKg", code: "VALIDATION" }, 400);
+    }
 
     const product = await prisma.masterProduct.create({
       data: {
@@ -125,6 +130,7 @@ masterProducts.post("/", requireMasterCatalogWrite, async (c) => {
         is_loose: Boolean(is_loose),
         unit: unit ? String(unit) : "pcs",
         basePrice: bp,
+        ratePerKg: rp,
         imageUrl: imageUrl ? String(imageUrl).trim().slice(0, 500) : null,
         preset_weights: Array.isArray(preset_weights) ? (preset_weights as unknown[]).map(Number).filter((n) => !isNaN(n)) : [],
         preset_prices: Array.isArray(preset_prices) ? (preset_prices as unknown[]).map((v) => parseMoney(v)).filter((n) => !isNaN(n)) : [],
@@ -146,7 +152,7 @@ masterProducts.patch("/:id", requireMasterCatalogWrite, async (c) => {
 
     const body = await c.req.json();
     const data: Record<string, unknown> = {};
-    const fields = ["name", "category", "brand", "barcode", "is_loose", "unit", "basePrice", "imageUrl", "preset_weights", "preset_prices", "isActive"] as const;
+    const fields = ["name", "category", "brand", "barcode", "is_loose", "unit", "basePrice", "ratePerKg", "imageUrl", "preset_weights", "preset_prices", "isActive"] as const;
     for (const k of fields) if (k in body) data[k] = (body as Record<string, unknown>)[k];
 
     if (data.barcode != null) {
@@ -163,6 +169,14 @@ masterProducts.patch("/:id", requireMasterCatalogWrite, async (c) => {
         const bp = parseMoney(data.basePrice);
         if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) return c.json({ error: "Invalid basePrice", code: "VALIDATION" }, 400);
         data.basePrice = bp;
+      }
+    }
+    if (data.ratePerKg != null) {
+      if (data.ratePerKg == null || String(data.ratePerKg).trim() === "") data.ratePerKg = null;
+      else {
+        const rp = parseMoney(data.ratePerKg);
+        if (isNaN(rp) || rp < 0 || rp > MAX_MONEY) return c.json({ error: "Invalid ratePerKg", code: "VALIDATION" }, 400);
+        data.ratePerKg = rp;
       }
     }
     if (data.name != null) data.name = String(data.name).trim();
@@ -235,6 +249,11 @@ masterProducts.post("/batch", requireMasterCatalogWrite, async (c) => {
         bp = parseMoney(r.basePrice);
         if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) { errors.push({ index: i, error: "invalid basePrice" }); continue; }
       }
+      let rp: number | null = null;
+      if (r.ratePerKg != null && String(r.ratePerKg).trim() !== "") {
+        rp = parseMoney(r.ratePerKg);
+        if (isNaN(rp) || rp < 0 || rp > MAX_MONEY) { errors.push({ index: i, error: "invalid ratePerKg" }); continue; }
+      }
 
       prepared.push({
         name,
@@ -244,6 +263,7 @@ masterProducts.post("/batch", requireMasterCatalogWrite, async (c) => {
         is_loose: Boolean(r.is_loose),
         unit: r.unit ? String(r.unit) : "pcs",
         basePrice: bp,
+        ratePerKg: rp,
         imageUrl: r.imageUrl ? String(r.imageUrl).trim().slice(0, 500) : null,
         preset_weights: Array.isArray(r.preset_weights) ? r.preset_weights.map(Number).filter((n: number) => !isNaN(n)) : [],
         preset_prices: Array.isArray(r.preset_prices) ? r.preset_prices.map((v: unknown) => parseMoney(v)).filter((n: number) => !isNaN(n)) : [],

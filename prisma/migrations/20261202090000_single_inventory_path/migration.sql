@@ -71,7 +71,10 @@ SELECT
     BOOL_OR("is_loose"),
     MIN("unit"),
     MIN("price"),
+    -- Keep an image only when every non-deleted row in the group has the same
+    -- non-empty URL: one shop with a URL and another with none must not copy it.
     CASE WHEN COUNT(DISTINCT NULLIF("imageUrl", '')) = 1
+          AND COUNT(*) FILTER (WHERE NULLIF("imageUrl", '') IS NULL) = 0
          THEN MIN(NULLIF("imageUrl", '')) ELSE NULL END,
     COALESCE(MIN("preset_weights"), '{}'::DECIMAL(12, 3)[]),
     COALESCE(MIN("preset_prices"), '{}'::DECIMAL(12, 2)[]),
