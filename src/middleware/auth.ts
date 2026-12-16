@@ -99,6 +99,66 @@ export function requireRole(...roles: string[]) {
   };
 }
 
+// Read the permission fresh from the DB, never from the (stale) JWT, so an
+// owner's grant/revoke takes effect immediately. Fails closed on DB errors.
+async function staffCanManageInventory(c: Context): Promise<boolean> {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user || user.role !== "STAFF") return false;
+  try {
+    const row = await prisma.user.findUnique({
+      where: { id: user.userId },
+      select: { canManageInventory: true },
+    });
+    return row?.canManageInventory === true;
+  } catch {
+    return false;
+  }
+}
+
+function forbidden(c: Context, message: string) {
+  return c.json({ error: message, code: "FORBIDDEN" }, 403);
+}
+
+// Shop inventory writes: owner always, staff only with canManageInventory.
+// SUPER_ADMIN is platform-only and must not write shop stock; use the master
+// catalog helpers for platform data.
+export async function requireInventoryWrite(c: Context, next: Next) {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user) return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
+  if (user.role === "SHOP_OWNER" || (user.role === "STAFF" && (await staffCanManageInventory(c)))) {
+    await next();
+    return;
+  }
+  return forbidden(c, "Forbidden — inventory access not granted by owner");
+}
+
+// Shop configuration/management writes are owner-only; SUPER_ADMIN is denied
+// for shop-scoped writes (it manages the platform, not a shop).
+export async function requireShopManage(c: Context, next: Next) {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user) return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
+  if (user.role !== "SHOP_OWNER") return forbidden(c, "Forbidden — requires role: SHOP_OWNER");
+  await next();
+}
+
+// Platform master catalog writes are SUPER_ADMIN-only; shop roles cannot write
+// the shared catalog (they work through their shop-scoped products instead).
+export async function requireMasterCatalogWrite(c: Context, next: Next) {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user) return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
+  if (user.role !== "SUPER_ADMIN") return forbidden(c, "Forbidden — requires role: SUPER_ADMIN");
+  await next();
+}
+
+// Read access to the master catalog: platform admins, owners, and staff whose
+// owner granted inventory management.
+export async function canBrowseMasterCatalog(c: Context): Promise<boolean> {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user) return false;
+  if (user.role === "SUPER_ADMIN" || user.role === "SHOP_OWNER") return true;
+  return staffCanManageInventory(c);
+}
+
 // Allow SUPER_ADMIN to access any shop via x-shop-id header, otherwise enforce shopId from token
 export async function enforceShopScope(c: Context, next: Next) {
   const user = (c as any).get("user") as JwtPayload | undefined;

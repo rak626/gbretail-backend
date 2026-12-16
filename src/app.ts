@@ -8,7 +8,6 @@ import { defaultCodeForStatus, toAppError } from "./lib/errors.js";
 
 import health from "./routes/health.js";
 import stats from "./routes/stats.js";
-import products from "./routes/products.js";
 import customers from "./routes/customers.js";
 import orders from "./routes/orders.js";
 import ledger from "./routes/ledger.js";
@@ -18,9 +17,9 @@ import shops from "./routes/shops.js";
 import counters from "./routes/counters.js";
 import users from "./routes/users.js";
 import storefront from "./routes/storefront.js";
-import transfers from "./routes/transfers.js";
 import masterProducts from "./routes/master-products.js";
 import shopProducts from "./routes/shop-products.js";
+import stockAlerts from "./routes/stock-alerts.js";
 
 export function createApp() {
   const app = new Hono();
@@ -140,14 +139,13 @@ export function createApp() {
   app.route("/api/users", users);
   app.route("/api/health", health);
   app.route("/api/stats", stats);
-  app.route("/api/products", products);
   app.route("/api/customers", customers);
   app.route("/api/orders", orders);
   app.route("/api/ledger", ledger);
   app.route("/api/analytics", analytics);
-  app.route("/api/transfers", transfers);
   app.route("/api/master-products", masterProducts);
   app.route("/api/shop-products", shopProducts);
+  app.route("/api/stock-alerts", stockAlerts);
 
   // 404
   app.notFound((c) => c.json({ error: "Not Found", code: "NOT_FOUND", path: c.req.path }, 404));

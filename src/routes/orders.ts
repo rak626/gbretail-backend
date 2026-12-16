@@ -8,6 +8,7 @@ import { getShopScope } from "../lib/shopScope.js";
 import { resolveStaffCounter } from "../lib/staffCounter.js";
 import { round2, parseMoney, dec, MAX_MONEY } from "../lib/money.js";
 import { getIdempotencyKey, isValidIdempotencyKey, fingerprint } from "../lib/idempotency.js";
+import { recordStockTransition, resolveOpenAlerts } from "../lib/stockAlerts.js";
 
 const orders = new Hono();
 
@@ -243,6 +244,11 @@ orders.post("/", async (c) => {
     // (resolved from DB inside the tx); the loop below only validates money shape.
     let gross = 0;
     for (const it of items as Record<string, unknown>[]) {
+      // One inventory path: billable lines must identify a ShopProduct. Legacy
+      // productId-only lines (custom items aside) are rejected, not silently billed.
+      if (!it.isCustom && !it.shopProductId) {
+        return c.json({ error: `Line for ${(it as any).name} requires shopProductId`, code: "VALIDATION" }, 400);
+      }
       const lt = parseMoney((it as any).lineTotal);
       const price = parseMoney((it as any).price);
       if (isNaN(lt) || lt < 0 || lt > MAX_MONEY) return c.json({ error: `Invalid lineTotal for ${(it as any).name}`, code: "VALIDATION" }, 400);
@@ -291,7 +297,7 @@ orders.post("/", async (c) => {
           splitCash: tenderCash,
           splitUpi: tenderUpi,
           items: (items as Record<string, unknown>[]).map((it) => ({
-            productId: (it.productId as string) || null,
+            shopProductId: (it.shopProductId as string) || null,
             name: String(it.name),
             price: (it as any).price,
             qty: Number((it as any).quantity ?? (it as any).weight ?? 1),
@@ -422,29 +428,7 @@ orders.post("/", async (c) => {
         });
       }
 
-      // Resolve costPrice from DB — never trust client cost (profit manipulation).
-      const prodIds = (items as Record<string, unknown>[])
-        .filter((it) => !it.isCustom && it.productId)
-        .map((it) => String(it.productId));
-      const dbProds = prodIds.length
-        ? await tx.product.findMany({ where: { id: { in: prodIds } }, select: { id: true, costPrice: true, shopId: true, deletedAt: true, stockQuantity: true } })
-        : [];
-      const costMap = new Map<string, number>(dbProds.map((p) => [p.id, dec((p as any).costPrice)]));
-      const prodById = new Map(dbProds.map((p) => [p.id, p]));
-      // Fail fast on missing/foreign/deleted products before creating the order
-      for (const it of items as Record<string, unknown>[]) {
-        if (!it.isCustom && it.productId) {
-          const pid = String(it.productId);
-          const prod = prodById.get(pid) as any;
-          if (!prod) throw new AppError(404, `Product ${(it as any).name} not found`, "NOT_FOUND");
-          if (prod.shopId && prod.shopId !== shopId && user.role !== "SUPER_ADMIN") {
-            throw new AppError(403, `Product ${(it as any).name} does not belong to your shop`, "FORBIDDEN");
-          }
-          if (prod.deletedAt) throw new AppError(404, `Product ${(it as any).name} is deleted`, "NOT_FOUND");
-        }
-      }
-
-      // ShopProduct resolution — new common inventory path
+      // ShopProduct resolution — the only inventory path.
       const shopProductIds = (items as Record<string, unknown>[])
         .filter((it) => !it.isCustom && it.shopProductId)
         .map((it) => String(it.shopProductId));
@@ -452,6 +436,8 @@ orders.post("/", async (c) => {
         ? await tx.shopProduct.findMany({ where: { id: { in: shopProductIds } }, select: { id: true, masterProductId: true, shopId: true, costPrice: true, stockQuantity: true, deletedAt: true, isEnabled: true } })
         : [];
       const shopProdMap = new Map(dbShopProds.map((p) => [p.id, p]));
+      // Snapshot stock before any decrement so the alert helper can see the crossing.
+      const beforeStockById = new Map(dbShopProds.map((p) => [p.id, dec(p.stockQuantity)]));
       for (const it of items as Record<string, unknown>[]) {
         if (!it.isCustom && it.shopProductId) {
           const spid = String(it.shopProductId);
@@ -535,16 +521,13 @@ orders.post("/", async (c) => {
           ...(idemKey ? { idempotencyKey: idemKey, idempotencyFingerprint: orderFingerprint } : {}),
           items: {
             create: (items as Record<string, unknown>[]).map((it) => {
-              const pid = (it.productId as string) || null;
               const spid = (it.shopProductId as string) || null;
               const customCost = it.costPrice != null ? parseMoney(it.costPrice) : NaN;
               const alloc = spid ? itemAllocations.get(spid) : null;
               const shopProd = spid ? shopProdMap.get(spid) : null;
               return {
-                productId: pid,
                 shopProductId: spid,
                 shopProductBatchId: alloc?.batchId ?? null,
-                batchId: alloc?.batchId ?? null,
                 name: String(it.name),
                 price: round2(Number(it.price)),
                 unit: String(it.unit ?? "pcs"),
@@ -552,7 +535,7 @@ orders.post("/", async (c) => {
                 weight: it.weight != null ? Number(it.weight) : null,
                 lineTotal: round2(Number(it.lineTotal)),
                 isCustom: Boolean(it.isCustom),
-                costPrice: spid && !it.isCustom ? (shopProd?.costPrice ?? 0) : (pid && !it.isCustom ? (costMap.get(pid) ?? 0) : isNaN(customCost) ? null : customCost),
+                costPrice: spid && !it.isCustom ? (shopProd?.costPrice ?? 0) : isNaN(customCost) ? null : customCost,
                 category: it.category ? String(it.category) : null,
               };
             }),
@@ -619,46 +602,8 @@ orders.post("/", async (c) => {
         }
       }
 
-      // Legacy backward compat: deduct from Product stock for items with productId only
-      const legacyBatchDecrements = new Map<string, number>();
-      const decrementedLegacyIds: string[] = [];
-      for (const it of items as Record<string, unknown>[]) {
-        if (!it.isCustom && it.productId && !it.shopProductId) {
-          const pid = String(it.productId);
-          const qty = Number(it.quantity ?? it.weight ?? 1);
-          if (qty <= 0) continue;
-          decrementedLegacyIds.push(pid);
-          const res = await tx.product.updateMany({
-            where: { id: pid, stockQuantity: { gte: qty } },
-            data: { stockQuantity: { decrement: qty } },
-          });
-          if ((res as any).count === 0) {
-            const fresh = await tx.product.findUnique({ where: { id: pid }, select: { stockQuantity: true, name: true } });
-            throw new AppError(409, `Insufficient stock for ${fresh?.name ?? (it as any).name}. Available: ${dec((fresh as any)?.stockQuantity) ?? 0}, requested: ${qty}`, "INSUFFICIENT_STOCK");
-          }
-        }
-      }
-      // Apply legacy ProductBatch-level decrements
-      for (const it of items as Record<string, unknown>[]) {
-        if (!it.isCustom && it.productId && !it.shopProductId && it.batchId) {
-          const qty = Number(it.quantity ?? it.weight ?? 1);
-          if (qty <= 0) continue;
-          const bid = String(it.batchId);
-          const current = legacyBatchDecrements.get(bid) ?? 0;
-          legacyBatchDecrements.set(bid, current + qty);
-        }
-      }
-      for (const [batchId, totalQty] of legacyBatchDecrements) {
-        const res = await tx.productBatch.updateMany({
-          where: { id: batchId, quantity: { gte: totalQty } },
-          data: { quantity: { decrement: totalQty } },
-        });
-        if ((res as any).count === 0) {
-          throw new AppError(409, `Insufficient batch stock for batch ${batchId}`, "INSUFFICIENT_STOCK");
-        }
-      }
-
-      // Low stock warnings (ShopProduct-level)
+      // Low-stock warnings (informational) and persisted alerts share the same
+      // post-decrement read. recordStockTransition dedupes and runs on this tx.
       const uniqueDecrementedIds = [...new Set(decrementedShopProductIds)];
       if (uniqueDecrementedIds.length) {
         const afters = await tx.shopProduct.findMany({
@@ -666,35 +611,24 @@ orders.post("/", async (c) => {
           select: { id: true, stockQuantity: true, lowStockThreshold: true, masterProduct: { select: { name: true, unit: true } } },
         });
         for (const after of afters) {
-          if (dec((after as any).stockQuantity) <= dec((after as any).lowStockThreshold ?? 10)) {
+          const stockQuantity = dec((after as any).stockQuantity);
+          const lowStockThreshold = dec((after as any).lowStockThreshold ?? 10);
+          if (stockQuantity <= lowStockThreshold) {
             lowStockWarnings.push({
               productId: (after as any).id,
               name: (after as any).masterProduct?.name ?? "",
-              stockQuantity: dec((after as any).stockQuantity),
-              lowStockThreshold: dec((after as any).lowStockThreshold ?? 10),
+              stockQuantity,
+              lowStockThreshold,
               unit: (after as any).masterProduct?.unit ?? "pcs",
             });
           }
-        }
-      }
-
-      // Low stock warnings (legacy Product-level)
-      const uniqueLegacyIds = [...new Set(decrementedLegacyIds)];
-      if (uniqueLegacyIds.length) {
-        const legacyAfters = await tx.product.findMany({
-          where: { id: { in: uniqueLegacyIds } },
-          select: { id: true, stockQuantity: true, name: true, lowStockThreshold: true, unit: true },
-        });
-        for (const after of legacyAfters) {
-          if (dec((after as any).stockQuantity) <= dec((after as any).lowStockThreshold ?? 10)) {
-            lowStockWarnings.push({
-              productId: (after as any).id,
-              name: (after as any).name,
-              stockQuantity: dec((after as any).stockQuantity),
-              lowStockThreshold: dec((after as any).lowStockThreshold ?? 10),
-              unit: (after as any).unit ?? "pcs",
-            });
-          }
+          await recordStockTransition(tx, {
+            shopId: shopId!,
+            shopProductId: after.id,
+            before: beforeStockById.get(after.id) ?? stockQuantity,
+            after: stockQuantity,
+            threshold: lowStockThreshold,
+          });
         }
       }
 
@@ -780,25 +714,24 @@ orders.patch("/:id/status", async (c) => {
       const total = Number(existing.total ?? 0);
       await prisma.$transaction(async (tx: any) => {
         await tx.order.update({ where: { id }, data: { status: "cancelled" } });
+        const restoredIds = new Set<string>();
         for (const it of existing.items ?? []) {
           if (!it.isCustom) {
             const qty = Number(it.quantity ?? it.weight ?? 0);
-            if (qty > 0) {
-              // Restore ShopProduct stock (new common inventory)
-              if (it.shopProductId) {
-                await tx.shopProduct.updateMany({ where: { id: String(it.shopProductId) }, data: { stockQuantity: { increment: qty } } });
-                if (it.shopProductBatchId) {
-                  await tx.shopProductBatch.update({ where: { id: it.shopProductBatchId }, data: { quantity: { increment: qty } } });
-                }
+            if (qty > 0 && it.shopProductId) {
+              const spid = String(it.shopProductId);
+              await tx.shopProduct.updateMany({ where: { id: spid }, data: { stockQuantity: { increment: qty } } });
+              if (it.shopProductBatchId) {
+                await tx.shopProductBatch.update({ where: { id: it.shopProductBatchId }, data: { quantity: { increment: qty } } });
               }
-              // Restore Product stock (legacy backward compat)
-              if (it.productId) {
-                await tx.product.updateMany({ where: { id: String(it.productId) }, data: { stockQuantity: { increment: qty } } });
-                if (it.batchId) {
-                  await tx.productBatch.update({ where: { id: it.batchId }, data: { quantity: { increment: qty } } });
-                }
-              }
+              restoredIds.add(spid);
             }
+          }
+        }
+        for (const spid of restoredIds) {
+          const sp = await tx.shopProduct.findUnique({ where: { id: spid }, select: { stockQuantity: true, lowStockThreshold: true } });
+          if (sp && dec(sp.stockQuantity) > dec(sp.lowStockThreshold ?? 10)) {
+            await resolveOpenAlerts(tx, String(existing.shopId), spid);
           }
         }
         if (existing.customerId) {
@@ -955,25 +888,25 @@ orders.delete("/:id", async (c) => {
       const upd = await tx.order.updateMany({ where: { id, deletedAt: null }, data: { deletedAt: new Date() } });
       if (upd.count === 0) return;
       // Restore stock for non-custom items
+      const restoredIds = new Set<string>();
       for (const it of (existing as any).items ?? []) {
         if (!it.isCustom) {
           const qty = Number(it.quantity ?? it.weight ?? 0);
-          if (qty > 0) {
-            // Restore ShopProduct stock (new common inventory)
-            if (it.shopProductId) {
-              await tx.shopProduct.updateMany({ where: { id: String(it.shopProductId) }, data: { stockQuantity: { increment: qty } } });
-              if (it.shopProductBatchId) {
-                await tx.shopProductBatch.update({ where: { id: it.shopProductBatchId }, data: { quantity: { increment: qty } } });
-              }
+          if (qty > 0 && it.shopProductId) {
+            const spid = String(it.shopProductId);
+            await tx.shopProduct.updateMany({ where: { id: spid }, data: { stockQuantity: { increment: qty } } });
+            if (it.shopProductBatchId) {
+              await tx.shopProductBatch.update({ where: { id: it.shopProductBatchId }, data: { quantity: { increment: qty } } });
             }
-            // Restore Product stock (legacy backward compat)
-            if (it.productId) {
-              await tx.product.updateMany({ where: { id: String(it.productId) }, data: { stockQuantity: { increment: qty } } });
-              if (it.batchId) {
-                await tx.productBatch.update({ where: { id: it.batchId }, data: { quantity: { increment: qty } } });
-              }
-            }
+            restoredIds.add(spid);
           }
+        }
+      }
+      // Restocking above the threshold clears any open alert for that shop product.
+      for (const spid of restoredIds) {
+        const sp = await tx.shopProduct.findUnique({ where: { id: spid }, select: { stockQuantity: true, lowStockThreshold: true } });
+        if (sp && dec(sp.stockQuantity) > dec(sp.lowStockThreshold ?? 10)) {
+          await resolveOpenAlerts(tx, String((existing as any).shopId), spid);
         }
       }
       // Reverse customer aggregates (totalSpent/totalOrders; balance untouched — no ledger linked by guard above)
@@ -1011,57 +944,43 @@ orders.post("/:id/restore", async (c) => {
     const customerId = (existing as any).customerId as string | null;
     try {
       await prisma.$transaction(async (tx) => {
-        // Re-apply stock with availability check — fail if product deleted or insufficient
+        // Re-apply stock with availability check — fail if shop product deleted or insufficient
         for (const it of (existing as any).items ?? []) {
-          if (!it.isCustom) {
+          if (!it.isCustom && it.shopProductId) {
             const qty = Number(it.quantity ?? it.weight ?? 0);
             if (qty <= 0) continue;
-            // Re-apply ShopProduct stock (new common inventory)
-            if (it.shopProductId) {
-              const sp = await tx.shopProduct.findUnique({ where: { id: String(it.shopProductId) } });
-              if (!sp || (sp as any).deletedAt) throw new AppError(409, `Cannot restore — shop product ${(it as any).name} is deleted`, "NOT_FOUND");
-              const res = await tx.shopProduct.updateMany({
-                where: { id: String(it.shopProductId), stockQuantity: { gte: qty } },
-                data: { stockQuantity: { decrement: qty } },
+            const spid = String(it.shopProductId);
+            const sp = await tx.shopProduct.findUnique({ where: { id: spid } });
+            if (!sp || (sp as any).deletedAt) throw new AppError(409, `Cannot restore — shop product ${(it as any).name} is deleted`, "NOT_FOUND");
+            const res = await tx.shopProduct.updateMany({
+              where: { id: spid, stockQuantity: { gte: qty } },
+              data: { stockQuantity: { decrement: qty } },
+            });
+            if ((res as any).count === 0) {
+              const fresh = await tx.shopProduct.findUnique({ where: { id: spid }, select: { stockQuantity: true, masterProduct: { select: { name: true } } } });
+              throw new AppError(409, `Cannot restore — insufficient stock for ${(fresh as any)?.masterProduct?.name ?? (it as any).name}`, "INSUFFICIENT_STOCK");
+            }
+            // Re-decrement ShopProductBatch quantity (consume from the same batch)
+            if (it.shopProductBatchId) {
+              const batchRes = await tx.shopProductBatch.updateMany({
+                where: { id: it.shopProductBatchId, quantity: { gte: qty } },
+                data: { quantity: { decrement: qty } },
               });
-              if ((res as any).count === 0) {
-                const fresh = await tx.shopProduct.findUnique({ where: { id: String(it.shopProductId) }, select: { stockQuantity: true, masterProduct: { select: { name: true } } } });
-                throw new AppError(409, `Cannot restore — insufficient stock for ${(fresh as any)?.masterProduct?.name ?? (it as any).name}`, "INSUFFICIENT_STOCK");
-              }
-              // Re-decrement ShopProductBatch quantity (FEFO — consume from the same batch)
-              if (it.shopProductBatchId) {
-                const batchRes = await tx.shopProductBatch.updateMany({
-                  where: { id: it.shopProductBatchId, quantity: { gte: qty } },
-                  data: { quantity: { decrement: qty } },
-                });
-                if ((batchRes as any).count === 0) {
-                  throw new AppError(409, `Cannot restore — insufficient batch stock for ${(it as any).name}`, "INSUFFICIENT_STOCK");
-                }
+              if ((batchRes as any).count === 0) {
+                throw new AppError(409, `Cannot restore — insufficient batch stock for ${(it as any).name}`, "INSUFFICIENT_STOCK");
               }
             }
-            // Re-apply Product stock (legacy backward compat)
-            if (it.productId) {
-              const prod = await tx.product.findUnique({ where: { id: String(it.productId) } });
-              if (!prod || (prod as any).deletedAt) throw new AppError(409, `Cannot restore — product ${(it as any).name} is deleted`, "NOT_FOUND");
-              const res = await tx.product.updateMany({
-                where: { id: String(it.productId), stockQuantity: { gte: qty } },
-                data: { stockQuantity: { decrement: qty } },
-              });
-              if ((res as any).count === 0) {
-                const fresh = await tx.product.findUnique({ where: { id: String(it.productId) }, select: { stockQuantity: true, name: true } });
-                throw new AppError(409, `Cannot restore — insufficient stock for ${fresh?.name ?? (it as any).name}`, "INSUFFICIENT_STOCK");
-              }
-              // Re-decrement batch quantity (FEFO — consume from the same batch)
-              if (it.batchId) {
-                const batchRes = await tx.productBatch.updateMany({
-                  where: { id: it.batchId, quantity: { gte: qty } },
-                  data: { quantity: { decrement: qty } },
-                });
-                if ((batchRes as any).count === 0) {
-                  throw new AppError(409, `Cannot restore — insufficient batch stock for ${(it as any).name}`, "INSUFFICIENT_STOCK");
-                }
-              }
-            }
+            const after = await tx.shopProduct.findUniqueOrThrow({
+              where: { id: spid },
+              select: { stockQuantity: true, lowStockThreshold: true },
+            });
+            await recordStockTransition(tx, {
+              shopId: String((existing as any).shopId),
+              shopProductId: spid,
+              before: dec((sp as any).stockQuantity),
+              after: after.stockQuantity,
+              threshold: after.lowStockThreshold,
+            });
           }
         }
         const upd = await tx.order.updateMany({ where: { id, deletedAt: { not: null } }, data: { deletedAt: null } });

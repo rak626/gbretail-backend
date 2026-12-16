@@ -22,7 +22,7 @@ describe("ledger", () => {
       method: "POST",
       headers: authHeaders(token),
       body: JSON.stringify({
-        items: [{ productId: "ptest1", name: "T1", price: 100, unit: "pcs", quantity: 1, lineTotal: 100 }],
+        items: [{ shopProductId: "sp1", name: "T1", price: 100, unit: "pcs", quantity: 1, lineTotal: 100 }],
         total: 100,
         paymentMethod: "khata",
         customerName: "Khata Guy",
@@ -72,7 +72,7 @@ describe("ledger", () => {
 describe("db constraints + health", () => {
   it("CHECK blocks negative stock and bad creditDays", async () => {
     const p = testPrisma();
-    await expect(p.product.update({ where: { id: "ptest1" }, data: { stockQuantity: -1 } as any })).rejects.toThrow();
+    await expect(p.shopProduct.update({ where: { id: "sp1" }, data: { stockQuantity: -1 } })).rejects.toThrow();
     await expect(
       p.ledgerEntry.create({
         data: { shopId: "shop_test", customerId: (await p.customer.create({ data: { shopId: "shop_test", name: "C" } })).id, amount: 10, creditDays: 0, dueDate: new Date(), status: "pending" as any },
@@ -80,15 +80,11 @@ describe("db constraints + health", () => {
     ).rejects.toThrow();
   });
 
-  it("active-only barcode allows reuse after soft-delete", async () => {
-    const token = await login(app, "owner@test.local", "ownerpass1");
-    const mk = (name: string) => ({ name, category: "T", is_loose: false, price: 5, costPrice: 3, barcode: "REUSEME1" });
-    const r1 = await app.request("/api/products", { method: "POST", headers: authHeaders(token), body: JSON.stringify(mk("A")) });
-    expect(r1.status).toBe(201);
-    const id = (((await r1.json()) as any).product as any).id;
-    await app.request(`/api/products/${id}`, { method: "DELETE", headers: authHeaders(token) });
-    const r2 = await app.request("/api/products", { method: "POST", headers: authHeaders(token), body: JSON.stringify(mk("B")) });
-    expect(r2.status).toBe(201);
+  it("master barcode is globally unique", async () => {
+    const p = testPrisma();
+    const mk = (id: string) => ({ id, name: `Master ${id}`, category: "T", barcode: "UNIQUEBARCODE1" });
+    await expect(p.masterProduct.create({ data: mk("mp_unique_1") })).resolves.toBeTruthy();
+    await expect(p.masterProduct.create({ data: mk("mp_unique_2") })).rejects.toThrow();
   });
 
   it("health reports connected", async () => {

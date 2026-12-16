@@ -15,9 +15,9 @@ beforeEach(async () => {
   await seedShop();
 });
 
-function bill(productId: string, price: number, method = "cash", extra: Record<string, unknown> = {}) {
+function bill(shopProductId: string, price: number, method = "cash", extra: Record<string, unknown> = {}) {
   return {
-    items: [{ productId, name: "Test Prod 1", price, unit: "pcs", quantity: 1, lineTotal: price }],
+    items: [{ shopProductId, name: "Test Prod 1", price, unit: "pcs", quantity: 1, lineTotal: price }],
     total: price,
     paymentMethod: method,
     ...extra,
@@ -31,7 +31,7 @@ describe("orders", () => {
       app.request("/api/orders", {
         method: "POST",
         headers: authHeaders(token, { "Idempotency-Key": key }),
-        body: JSON.stringify(bill("ptest1", 100)),
+        body: JSON.stringify(bill("sp1", 100)),
       });
     const r1 = await mk("ord-key-000001");
     expect(r1.status).toBe(201);
@@ -44,7 +44,7 @@ describe("orders", () => {
 
   it("replays same idempotency key (no double bill)", async () => {
     const token = await login(app, "owner@test.local", "ownerpass1");
-    const body = JSON.stringify(bill("ptest1", 100));
+    const body = JSON.stringify(bill("sp1", 100));
     const h = { "Idempotency-Key": "replay-key-12345" };
     const r1 = await app.request("/api/orders", { method: "POST", headers: authHeaders(token, h), body });
     const r2 = await app.request("/api/orders", { method: "POST", headers: authHeaders(token, h), body });
@@ -59,8 +59,8 @@ describe("orders", () => {
   it("rejects same key with different payload (422)", async () => {
     const token = await login(app, "owner@test.local", "ownerpass1");
     const h = { "Idempotency-Key": "reuse-key-99999" };
-    await app.request("/api/orders", { method: "POST", headers: authHeaders(token, h), body: JSON.stringify(bill("ptest1", 100)) });
-    const r2 = await app.request("/api/orders", { method: "POST", headers: authHeaders(token, h), body: JSON.stringify(bill("ptest2", 50)) });
+    await app.request("/api/orders", { method: "POST", headers: authHeaders(token, h), body: JSON.stringify(bill("sp1", 100)) });
+    const r2 = await app.request("/api/orders", { method: "POST", headers: authHeaders(token, h), body: JSON.stringify(bill("sp2", 50)) });
     expect(r2.status).toBe(422);
   });
 
@@ -69,13 +69,13 @@ describe("orders", () => {
     const bad = await app.request("/api/orders", {
       method: "POST",
       headers: authHeaders(token),
-      body: JSON.stringify({ ...bill("ptest1", 100), discount: 150 }),
+      body: JSON.stringify({ ...bill("sp1", 100), discount: 150 }),
     });
     expect(bad.status).toBe(400);
     const split = await app.request("/api/orders", {
       method: "POST",
       headers: authHeaders(token),
-      body: JSON.stringify({ ...bill("ptest1", 100, "split", { splitCash: 60, splitUpi: 30 }), total: 100 }),
+      body: JSON.stringify({ ...bill("sp1", 100, "split", { splitCash: 60, splitUpi: 30 }), total: 100 }),
     });
     expect(split.status).toBe(400);
   });
@@ -86,31 +86,31 @@ describe("orders", () => {
       method: "POST",
       headers: authHeaders(token),
       body: JSON.stringify({
-        items: [{ productId: "ptest1", name: "T", price: 100, unit: "pcs", quantity: 500, lineTotal: 50000 }],
+        items: [{ shopProductId: "sp1", name: "T", price: 100, unit: "pcs", quantity: 500, lineTotal: 50000 }],
         total: 50000,
         paymentMethod: "cash",
       }),
     });
     expect(big.status).toBe(409);
-    const before = await testPrisma().product.findUnique({ where: { id: "ptest1" } });
+    const before = await testPrisma().shopProduct.findUnique({ where: { id: "sp1" } });
     await app.request("/api/orders", {
       method: "POST",
       headers: authHeaders(token),
-      body: JSON.stringify(bill("ptest1", 100)),
+      body: JSON.stringify(bill("sp1", 100)),
     });
-    const after = await testPrisma().product.findUnique({ where: { id: "ptest1" } });
+    const after = await testPrisma().shopProduct.findUnique({ where: { id: "sp1" } });
     expect(Number((after as any).stockQuantity)).toBe(Number((before as any).stockQuantity) - 1);
   });
 
   it("void restores stock", async () => {
     const token = await login(app, "owner@test.local", "ownerpass1");
     const created = (await (
-      await app.request("/api/orders", { method: "POST", headers: authHeaders(token), body: JSON.stringify(bill("ptest2", 50)) })
+      await app.request("/api/orders", { method: "POST", headers: authHeaders(token), body: JSON.stringify(bill("sp2", 50)) })
     ).json()) as any;
-    const before = await testPrisma().product.findUnique({ where: { id: "ptest2" } });
+    const before = await testPrisma().shopProduct.findUnique({ where: { id: "sp2" } });
     const del = await app.request(`/api/orders/${created.order.id}`, { method: "DELETE", headers: authHeaders(token) });
     expect(del.status).toBe(200);
-    const after = await testPrisma().product.findUnique({ where: { id: "ptest2" } });
+    const after = await testPrisma().shopProduct.findUnique({ where: { id: "sp2" } });
     expect(Number((after as any).stockQuantity)).toBe(Number((before as any).stockQuantity) + 1);
   });
 });

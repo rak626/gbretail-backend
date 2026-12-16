@@ -90,7 +90,7 @@ analytics.get("/summary", async (c) => {
     const [orders, prevOrders, ledgerCreated, ledgerSettled, ledgerPending] = await Promise.all([
       prisma.order.findMany({
         where: whereCurrent,
-        select: { id: true, total: true, discount: true, paymentMethod: true, cashAmount: true, upiAmount: true, createdAt: true, items: { select: { productId: true, name: true, category: true, price: true, costPrice: true, quantity: true, weight: true, lineTotal: true } } },
+        select: { id: true, total: true, discount: true, paymentMethod: true, cashAmount: true, upiAmount: true, createdAt: true, items: { select: { shopProductId: true, name: true, category: true, price: true, costPrice: true, quantity: true, weight: true, lineTotal: true } } },
         orderBy: { createdAt: "asc" },
       }),
       prisma.order.findMany({
@@ -121,7 +121,7 @@ analytics.get("/summary", async (c) => {
 
     // For category & top products aggregation
     const categoryMap = new Map<string, { gross: number; net: number; profit: number; qty: number }>();
-    const productMap = new Map<string, { productId: string | null; name: string; category: string | null; qty: number; gross: number; profit: number }>();
+    const productMap = new Map<string, { shopProductId: string | null; name: string; category: string | null; qty: number; gross: number; profit: number }>();
 
     // Payment split (by method) + tender split (cash vs UPI inside split bills, for drawer tally)
     const paymentSplit: Record<string, number> = { cash: 0, upi: 0, khata: 0, split: 0 };
@@ -157,7 +157,7 @@ analytics.get("/summary", async (c) => {
         orderProfitNet += netProfitItem;
 
         // category aggregation (net)
-        const cat = it.category ?? (it as any).product?.category ?? "Uncategorized";
+        const cat = it.category ?? "Uncategorized";
         const entry = categoryMap.get(cat) ?? { gross: 0, net: 0, profit: 0, qty: 0 };
         const q = it.weight != null && it.weight > 0 ? Number(it.weight) : (it.quantity ? Number(it.quantity) : 1);
         entry.gross += Number(it.lineTotal);
@@ -168,9 +168,9 @@ analytics.get("/summary", async (c) => {
         categoryMap.set(cat, entry);
 
         // product aggregation
-        const pid = it.productId ?? it.name;
+        const pid = it.shopProductId ?? it.name;
         const pkey = `${pid}::${it.name}`;
-        const pEntry = productMap.get(pkey) ?? { productId: it.productId ?? null, name: it.name, category: cat, qty: 0, gross: 0, profit: 0 };
+        const pEntry = productMap.get(pkey) ?? { shopProductId: it.shopProductId ?? null, name: it.name, category: cat, qty: 0, gross: 0, profit: 0 };
         pEntry.qty += q;
         pEntry.gross += Number(it.lineTotal);
         pEntry.profit += netProfitItem;
@@ -603,7 +603,7 @@ analytics.get("/export", async (c) => {
     // Fetch orders (narrow select — never include full customer/shop joins for export)
     const orders = await prisma.order.findMany({
       where: { createdAt: { gte: start, lte: end }, deletedAt: null, ...shopFilter } as any,
-      select: { id: true, total: true, discount: true, paymentMethod: true, cashAmount: true, upiAmount: true, createdAt: true, items: { select: { name: true, category: true, price: true, costPrice: true, quantity: true, weight: true, lineTotal: true } } },
+      select: { id: true, total: true, discount: true, paymentMethod: true, cashAmount: true, upiAmount: true, createdAt: true, items: { select: { shopProductId: true, name: true, category: true, price: true, costPrice: true, quantity: true, weight: true, lineTotal: true } } },
       orderBy: { createdAt: "asc" },
     });
     const ledgerPending = await prisma.ledgerEntry.findMany({
@@ -643,7 +643,7 @@ analytics.get("/export", async (c) => {
         c.profit += np;
         c.qty += q;
         catMap.set(cat, c);
-        const key = `${it.productId ?? it.name}::${it.name}`;
+        const key = `${it.shopProductId ?? it.name}::${it.name}`;
         const p = productMap.get(key) ?? { name: it.name, category: cat, qty:0, gross:0, profit:0 };
         p.qty += q;
         p.gross += Number(it.lineTotal);

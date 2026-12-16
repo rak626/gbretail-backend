@@ -16,6 +16,10 @@ function createPrisma() {
 
 const prisma = createPrisma();
 
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
 async function hash(pw: string) {
   const rounds = parseInt(process.env.BCRYPT_ROUNDS ?? "10", 10) || 10;
   const salt = await bcrypt.genSalt(rounds);
@@ -44,6 +48,33 @@ async function upsertUserByEmail(data: {
     });
   }
   return prisma.user.create({ data: { ...data, isActive: true } });
+}
+
+/** Shared catalog: global identity, presets and suggested defaults only — no per-shop prices, stock or overrides. */
+async function seedMasterCatalog() {
+  for (const p of products) {
+    const masterData = {
+      name: p.name,
+      category: p.category,
+      barcode: p.barcode ?? null,
+      is_loose: p.is_loose,
+      unit: p.unit ?? "pcs",
+      // Legacy field names map exactly: rate_per_kg -> ratePerKg, price -> basePrice.
+      ratePerKg: p.rate_per_kg ?? null,
+      basePrice: p.price ?? null,
+      preset_weights: p.preset_weights ?? [],
+      preset_prices: p.preset_prices ?? [],
+      isActive: true,
+      deletedAt: null,
+      // No imageUrl in the demo data: none of the shops has a distinct image.
+    };
+    await prisma.masterProduct.upsert({
+      where: { id: `m_${p.id}` },
+      update: masterData,
+      create: { id: `m_${p.id}`, ...masterData },
+    });
+  }
+  console.log(`[SEED] Master catalog: ${products.length} shared products`);
 }
 
 async function seedShop(shopIndex: number, code: string, name: string, city: string, address: string) {
@@ -106,68 +137,48 @@ async function seedShop(shopIndex: number, code: string, name: string, city: str
 
   console.log(`[SEED] Shop ${shopIndex} counters: ${counter1.name}, ${counter2.name}`);
 
-  // Seed products with batches for this shop
   let onlineCount = 0;
   for (const p of products) {
-    const sell = (p as any).price ?? (p as any).rate_per_kg ?? 0;
-    const cost = sell ? Math.round(sell * 0.78 * 100) / 100 : 0;
-    const unit = (p as any).unit ?? "pcs";
-    const lowStockThreshold = (p as any).lowStockThreshold ?? 10;
+    // Loose products are sold by rate_per_kg; packaged ones by price.
+    const sell = p.price ?? p.rate_per_kg ?? 0;
+    const cost = p.costPrice ?? round2(sell * 0.78);
+    const lowStockThreshold = p.lowStockThreshold ?? 10;
     const makeOnline = shopIndex === 1 && onlineCount < 12 && sell > 0;
-    const onlinePrice = makeOnline ? Math.round(sell * 1.1 * 100) / 100 : null;
+    const onlinePrice = makeOnline ? round2(sell * 1.1) : null;
     if (makeOnline) onlineCount++;
 
-    const product = await prisma.product.upsert({
+    const listingData = {
+      shopId: shop.id,
+      masterProductId: `m_${p.id}`,
+      isEnabled: true,
+      // Legacy field names map exactly: price -> shopPrice, rate_per_kg -> shopRatePerKg.
+      shopPrice: p.price ?? null,
+      shopRatePerKg: p.rate_per_kg ?? null,
+      costPrice: cost,
+      lowStockThreshold,
+      // The master barcode is global; no shop-specific override in the demo data.
+      shopBarcode: null,
+      deletedAt: null,
+      isOnline: makeOnline,
+      onlinePrice,
+    };
+    const product = await prisma.shopProduct.upsert({
       where: { id: `p${shopIndex}_${p.id}` },
-      update: {
-        shopId: shop.id,
-        name: p.name,
-        is_loose: (p as any).is_loose,
-        rate_per_kg: (p as any).rate_per_kg ?? null,
-        barcode: (p as any).barcode ? `${(p as any).barcode}${shopIndex}` : null,
-        price: (p as any).price ?? null,
-        costPrice: (p as any).costPrice ?? cost,
-        category: (p as any).category,
-        unit,
-        lowStockThreshold,
-        preset_weights: (p as any).preset_weights ?? [],
-        preset_prices: (p as any).preset_prices ?? [],
-        deletedAt: null,
-        isOnline: makeOnline,
-        onlinePrice,
-      },
-      create: {
-        id: `p${shopIndex}_${p.id}`,
-        shopId: shop.id,
-        name: p.name,
-        is_loose: (p as any).is_loose,
-        rate_per_kg: (p as any).rate_per_kg ?? null,
-        barcode: (p as any).barcode ? `${(p as any).barcode}${shopIndex}` : null,
-        price: (p as any).price ?? null,
-        costPrice: (p as any).costPrice ?? cost,
-        category: (p as any).category,
-        unit,
-        lowStockThreshold,
-        preset_weights: (p as any).preset_weights ?? [],
-        preset_prices: (p as any).preset_prices ?? [],
-        stockQuantity: 100,
-        isOnline: makeOnline,
-        onlinePrice,
-      },
+      update: listingData,
+      create: { id: `p${shopIndex}_${p.id}`, ...listingData, stockQuantity: 100 },
     });
 
-    // Create 2 batches per product with staggered expiry dates
+    // Two batches per product with staggered expiry dates.
     const now = new Date();
-    const soon = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000); // 5 days
-    const later = new Date(Date.now() + 45 * 24 * 60 * 60 * 1000); // 45 days
+    const soon = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000);
+    const later = new Date(Date.now() + 45 * 24 * 60 * 60 * 1000);
 
-    await prisma.productBatch.upsert({
+    await prisma.shopProductBatch.upsert({
       where: { id: `batch_${shopIndex}_${p.id}_a` },
       update: { batchNo: `BATCH-A-${shopIndex}`, expiryDate: soon, mrp: sell, costPrice: cost, quantity: 50, receivedAt: now },
       create: {
         id: `batch_${shopIndex}_${p.id}_a`,
-        productId: product.id,
-        shopId: shop.id,
+        shopProductId: product.id,
         batchNo: `BATCH-A-${shopIndex}`,
         expiryDate: soon,
         mrp: sell,
@@ -176,13 +187,12 @@ async function seedShop(shopIndex: number, code: string, name: string, city: str
         receivedAt: now,
       },
     });
-    await prisma.productBatch.upsert({
+    await prisma.shopProductBatch.upsert({
       where: { id: `batch_${shopIndex}_${p.id}_b` },
       update: { batchNo: `BATCH-B-${shopIndex}`, expiryDate: later, mrp: sell, costPrice: cost, quantity: 50, receivedAt: now },
       create: {
         id: `batch_${shopIndex}_${p.id}_b`,
-        productId: product.id,
-        shopId: shop.id,
+        shopProductId: product.id,
         batchNo: `BATCH-B-${shopIndex}`,
         expiryDate: later,
         mrp: sell,
@@ -203,10 +213,19 @@ async function main() {
   const superHash = await hash(process.env.SEED_SUPER_PASSWORD || "super123");
   await upsertUserByEmail({ email: "super@gbretail.local", name: "Super Admin", passwordHash: superHash, role: "SUPER_ADMIN", shopId: null });
 
-  // Seed 3 shops
+  await seedMasterCatalog();
+
   const shop1 = await seedShop(1, "GB-SHOP-1001", "Main Bazaar Shop", "Central", "Main Road, Central Market");
   const shop2 = await seedShop(2, "GB-SHOP-1002", "East End Grocery", "East", "East Street, East End");
   const shop3 = await seedShop(3, "GB-SHOP-1003", "West Side Mart", "West", "West Avenue, West Side");
+
+  // Now that every listing points at a shared master, drop the per-shop demo
+  // masters an older seed left behind. Only unused demo rows are removed.
+  const obsoleteIds = products.flatMap((p) => [1, 2, 3].map((shopIndex) => `m${shopIndex}_${p.id}`));
+  const removed = await prisma.masterProduct.deleteMany({
+    where: { id: { in: obsoleteIds }, shopProducts: { none: {} } },
+  });
+  console.log(`[SEED] Removed ${removed.count} stale per-shop master(s) from older demo seeds`);
 
   const pwSource = process.env.SEED_SUPER_PASSWORD ? "SEED_* env (custom)" : "defaults (super123/owner123/staff123)";
   console.log(`[SEED] Users: super@gbretail.local / owner1@shop.local / owner2@shop.local / owner3@shop.local / staff1@shop.local / staff2@shop.local / staff3@shop.local (pw: ${pwSource})`);

@@ -23,7 +23,7 @@ describe("cursor pagination", () => {
         method: "POST",
         headers: authHeaders(token, { "Idempotency-Key": `cur-ord-${i}` }),
         body: JSON.stringify({
-          items: [{ productId: "ptest3", name: "T3", price: 25, unit: "pcs", quantity: 1, lineTotal: 25 }],
+          items: [{ shopProductId: "sp3", name: "T3", price: 25, unit: "pcs", quantity: 1, lineTotal: 25 }],
           total: 25,
           paymentMethod: "cash",
         }),
@@ -45,13 +45,6 @@ describe("cursor pagination", () => {
       const res = await app.request(path, { headers: authHeaders(token) });
       expect(res.status).toBe(400);
     }
-  });
-
-  it("products stock=low refuses cursor mode", async () => {
-    const token = await login(app, "owner@test.local", "ownerpass1");
-    const res = await app.request("/api/products?stock=low&cursor=abc", { headers: authHeaders(token) });
-    // invalid cursor decodes first OR unsupported-mode — either way 400
-    expect(res.status).toBe(400);
   });
 });
 

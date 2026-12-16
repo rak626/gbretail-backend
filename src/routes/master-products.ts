@@ -1,8 +1,13 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
 import { getShopScope } from "../lib/shopScope.js";
-import { requireAuth, requireRole } from "../middleware/auth.js";
+import {
+  requireAuth,
+  canBrowseMasterCatalog,
+  requireMasterCatalogWrite,
+} from "../middleware/auth.js";
+import type { JwtPayload } from "../lib/auth.js";
 import { parseMoney, MAX_MONEY } from "../lib/money.js";
 import { toAppError } from "../lib/errors.js";
 
@@ -10,9 +15,13 @@ const masterProducts = new Hono();
 
 masterProducts.use("*", requireAuth as any);
 
-// GET /api/master-products — SUPER_ADMIN sees all, others see enabled ones
+function currentUser(c: Context): JwtPayload | undefined {
+  return c.get("user") as JwtPayload | undefined;
+}
+
+// GET /api/master-products — SUPER_ADMIN sees all, shop roles see enabled ones
 masterProducts.get("/", async (c) => {
-  const user = (c as any).get("user") as any;
+  const isSuperAdmin = currentUser(c)?.role === "SUPER_ADMIN";
   const search = (c.req.query("search") ?? "").trim();
   const category = c.req.query("category") ?? "All";
   const isActive = c.req.query("isActive");
@@ -22,9 +31,8 @@ masterProducts.get("/", async (c) => {
   const page = isNaN(rawPage) ? 1 : Math.max(rawPage, 1);
 
   try {
-    // Only SUPER_ADMIN can list all master products; others see active ones
-    if (user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — SUPER_ADMIN only", code: "FORBIDDEN" }, 403);
+    if (!(await canBrowseMasterCatalog(c))) {
+      return c.json({ error: "Forbidden — inventory access not granted", code: "FORBIDDEN" }, 403);
     }
 
     const where: Record<string, unknown> = { deletedAt: null };
@@ -40,6 +48,12 @@ masterProducts.get("/", async (c) => {
     }
     if (isActive !== undefined) {
       where.isActive = isActive === "true";
+    }
+    // Shop roles can only ever see enabled, non-deleted catalog entries; an
+    // isActive query param must not be able to widen that scope.
+    if (!isSuperAdmin) {
+      where.isActive = true;
+      where.deletedAt = null;
     }
 
     const [items, total] = await Promise.all([
@@ -61,14 +75,16 @@ masterProducts.get("/", async (c) => {
 
 // GET /api/master-products/:id
 masterProducts.get("/:id", async (c) => {
-  const user = (c as any).get("user") as any;
+  const isSuperAdmin = currentUser(c)?.role === "SUPER_ADMIN";
   const id = c.req.param("id");
   try {
-    if (user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — SUPER_ADMIN only", code: "FORBIDDEN" }, 403);
+    if (!(await canBrowseMasterCatalog(c))) {
+      return c.json({ error: "Forbidden — inventory access not granted", code: "FORBIDDEN" }, 403);
     }
     const product = await prisma.masterProduct.findUnique({ where: { id } });
-    if (!product || product.deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
+    if (!product || product.deletedAt || (!isSuperAdmin && !product.isActive)) {
+      return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
+    }
     return c.json({ masterProduct: product });
   } catch (e) {
     const appErr = toAppError(e);
@@ -77,14 +93,10 @@ masterProducts.get("/:id", async (c) => {
 });
 
 // POST /api/master-products — create a master product (SUPER_ADMIN only)
-masterProducts.post("/", async (c) => {
-  const user = (c as any).get("user") as any;
+masterProducts.post("/", requireMasterCatalogWrite, async (c) => {
   try {
-    if (user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — SUPER_ADMIN only", code: "FORBIDDEN" }, 403);
-    }
     const body = await c.req.json();
-    const { name, category, brand, barcode, is_loose, unit, basePrice, imageUrl, preset_weights, preset_prices } = body as any;
+    const { name, category, brand, barcode, is_loose, unit, basePrice, ratePerKg, imageUrl, preset_weights, preset_prices } = body as any;
 
     if (!name || !category) {
       return c.json({ error: "name and category required", code: "VALIDATION" }, 400);
@@ -103,6 +115,11 @@ masterProducts.post("/", async (c) => {
       bp = parseMoney(basePrice);
       if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) return c.json({ error: "Invalid basePrice", code: "VALIDATION" }, 400);
     }
+    let rp: number | null = null;
+    if (ratePerKg != null && String(ratePerKg).trim() !== "") {
+      rp = parseMoney(ratePerKg);
+      if (isNaN(rp) || rp < 0 || rp > MAX_MONEY) return c.json({ error: "Invalid ratePerKg", code: "VALIDATION" }, 400);
+    }
 
     const product = await prisma.masterProduct.create({
       data: {
@@ -113,6 +130,7 @@ masterProducts.post("/", async (c) => {
         is_loose: Boolean(is_loose),
         unit: unit ? String(unit) : "pcs",
         basePrice: bp,
+        ratePerKg: rp,
         imageUrl: imageUrl ? String(imageUrl).trim().slice(0, 500) : null,
         preset_weights: Array.isArray(preset_weights) ? (preset_weights as unknown[]).map(Number).filter((n) => !isNaN(n)) : [],
         preset_prices: Array.isArray(preset_prices) ? (preset_prices as unknown[]).map((v) => parseMoney(v)).filter((n) => !isNaN(n)) : [],
@@ -126,19 +144,15 @@ masterProducts.post("/", async (c) => {
 });
 
 // PATCH /api/master-products/:id — update master product (SUPER_ADMIN only)
-masterProducts.patch("/:id", async (c) => {
-  const user = (c as any).get("user") as any;
+masterProducts.patch("/:id", requireMasterCatalogWrite, async (c) => {
   const id = c.req.param("id");
   try {
-    if (user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — SUPER_ADMIN only", code: "FORBIDDEN" }, 403);
-    }
     const existing = await prisma.masterProduct.findUnique({ where: { id } });
     if (!existing || existing.deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
 
     const body = await c.req.json();
     const data: Record<string, unknown> = {};
-    const fields = ["name", "category", "brand", "barcode", "is_loose", "unit", "basePrice", "imageUrl", "preset_weights", "preset_prices", "isActive"] as const;
+    const fields = ["name", "category", "brand", "barcode", "is_loose", "unit", "basePrice", "ratePerKg", "imageUrl", "preset_weights", "preset_prices", "isActive"] as const;
     for (const k of fields) if (k in body) data[k] = (body as Record<string, unknown>)[k];
 
     if (data.barcode != null) {
@@ -155,6 +169,14 @@ masterProducts.patch("/:id", async (c) => {
         const bp = parseMoney(data.basePrice);
         if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) return c.json({ error: "Invalid basePrice", code: "VALIDATION" }, 400);
         data.basePrice = bp;
+      }
+    }
+    if (data.ratePerKg != null) {
+      if (data.ratePerKg == null || String(data.ratePerKg).trim() === "") data.ratePerKg = null;
+      else {
+        const rp = parseMoney(data.ratePerKg);
+        if (isNaN(rp) || rp < 0 || rp > MAX_MONEY) return c.json({ error: "Invalid ratePerKg", code: "VALIDATION" }, 400);
+        data.ratePerKg = rp;
       }
     }
     if (data.name != null) data.name = String(data.name).trim();
@@ -178,13 +200,9 @@ masterProducts.patch("/:id", async (c) => {
 });
 
 // DELETE /api/master-products/:id — soft delete (SUPER_ADMIN only)
-masterProducts.delete("/:id", async (c) => {
-  const user = (c as any).get("user") as any;
+masterProducts.delete("/:id", requireMasterCatalogWrite, async (c) => {
   const id = c.req.param("id");
   try {
-    if (user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — SUPER_ADMIN only", code: "FORBIDDEN" }, 403);
-    }
     const existing = await prisma.masterProduct.findUnique({ where: { id } });
     if (!existing || existing.deletedAt) return c.json({ error: "Not found", code: "NOT_FOUND" }, 404);
 
@@ -201,12 +219,8 @@ masterProducts.delete("/:id", async (c) => {
 });
 
 // POST /api/master-products/batch — bulk import (≤500 rows)
-masterProducts.post("/batch", async (c) => {
-  const user = (c as any).get("user") as any;
+masterProducts.post("/batch", requireMasterCatalogWrite, async (c) => {
   try {
-    if (user.role !== "SUPER_ADMIN") {
-      return c.json({ error: "Forbidden — SUPER_ADMIN only", code: "FORBIDDEN" }, 403);
-    }
     const body = await c.req.json();
     const items = (body as any).items;
     if (!Array.isArray(items) || items.length === 0) return c.json({ error: "items[] required", code: "VALIDATION" }, 400);
@@ -235,6 +249,11 @@ masterProducts.post("/batch", async (c) => {
         bp = parseMoney(r.basePrice);
         if (isNaN(bp) || bp < 0 || bp > MAX_MONEY) { errors.push({ index: i, error: "invalid basePrice" }); continue; }
       }
+      let rp: number | null = null;
+      if (r.ratePerKg != null && String(r.ratePerKg).trim() !== "") {
+        rp = parseMoney(r.ratePerKg);
+        if (isNaN(rp) || rp < 0 || rp > MAX_MONEY) { errors.push({ index: i, error: "invalid ratePerKg" }); continue; }
+      }
 
       prepared.push({
         name,
@@ -244,6 +263,7 @@ masterProducts.post("/batch", async (c) => {
         is_loose: Boolean(r.is_loose),
         unit: r.unit ? String(r.unit) : "pcs",
         basePrice: bp,
+        ratePerKg: rp,
         imageUrl: r.imageUrl ? String(r.imageUrl).trim().slice(0, 500) : null,
         preset_weights: Array.isArray(r.preset_weights) ? r.preset_weights.map(Number).filter((n: number) => !isNaN(n)) : [],
         preset_prices: Array.isArray(r.preset_prices) ? r.preset_prices.map((v: unknown) => parseMoney(v)).filter((n: number) => !isNaN(n)) : [],

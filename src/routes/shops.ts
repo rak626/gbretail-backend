@@ -57,7 +57,7 @@ shops.get("/", async (c) => {
       const [owners, staffCounts, productCounts, lastOrders] = await Promise.all([
         prisma.user.findMany({ where: { shopId: { in: shopIds }, role: "SHOP_OWNER", deletedAt: null }, select: { id: true, name: true, email: true, isActive: true, shopId: true } }),
         prisma.user.groupBy({ by: ["shopId"], where: { shopId: { in: shopIds }, role: "STAFF", deletedAt: null }, _count: { _all: true } }),
-        prisma.product.groupBy({ by: ["shopId"], where: { shopId: { in: shopIds }, deletedAt: null }, _count: { _all: true } }),
+        prisma.shopProduct.groupBy({ by: ["shopId"], where: { shopId: { in: shopIds }, deletedAt: null, isEnabled: true }, _count: { _all: true } }),
         prisma.order.groupBy({ by: ["shopId"], where: { shopId: { in: shopIds }, deletedAt: null }, _max: { createdAt: true } }),
       ]);
       const ownerByShop = new Map(owners.map((o: any) => [o.shopId, o]));

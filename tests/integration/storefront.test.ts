@@ -15,8 +15,7 @@ beforeEach(async () => {
   await seedShop();
   const p = testPrisma();
   await p.shop.update({ where: { id: "shop_test" }, data: { city: "TestCity", isOnlineEnabled: true } });
-  await p.product.update({ where: { id: "ptest1" }, data: { isOnline: true, onlinePrice: 120 } as any });
-  await p.shopProduct.update({ where: { id: "sp1" }, data: { isOnline: true, onlinePrice: 120 } as any });
+  await p.shopProduct.update({ where: { id: "sp1" }, data: { isOnline: true, onlinePrice: 120 } });
 });
 
 async function registerGlobal(
@@ -102,7 +101,7 @@ describe("storefront (global online identity on core backend)", () => {
     const orderRes = await app.request("/api/store/orders", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "Idempotency-Key": "web-test-1" },
-      body: JSON.stringify({ shopId: "shop_test", items: [{ productId: "ptest1", qty: 2 }], fulfilment: "pickup" }),
+      body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 2 }], fulfilment: "pickup" }),
     });
     expect(orderRes.status).toBe(201);
     const order = ((await orderRes.json()) as any).order;
@@ -117,8 +116,8 @@ describe("storefront (global online identity on core backend)", () => {
     expect(order.customerId).toBe(rows[0]!.id);
 
     // Shared inventory: 100 → 98
-    const prod = await p.product.findUnique({ where: { id: "ptest1" } });
-    expect(Number((prod as any).stockQuantity)).toBe(98);
+    const prod = await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } });
+    expect(Number(prod.stockQuantity)).toBe(98);
 
     // POS sees the online order
     const staff = await login(app, "staff@test.local", "staffpass1");
@@ -131,11 +130,11 @@ describe("storefront (global online identity on core backend)", () => {
     expect(reg.status).toBe(201);
     const token = ((await reg.json()) as any).accessToken as string;
 
-    // Both ids set — exactly what the online cart sends after add-to-cart
+    // ShopProduct id — exactly what the online cart sends after add-to-cart
     const res = await app.request("/api/store/orders", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ shopId: "shop_test", items: [{ productId: "sp1", shopProductId: "sp1", qty: 2 }], fulfilment: "pickup" }),
+      body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 2 }], fulfilment: "pickup" }),
     });
     expect(res.status).toBe(201);
     const order = ((await res.json()) as any).order;
@@ -143,13 +142,12 @@ describe("storefront (global online identity on core backend)", () => {
 
     const item = order.items[0];
     expect(item.shopProductId).toBe("sp1");
-    expect(item.productId).toBeNull();
+    expect(item.productId).toBeUndefined();
     expect(Number(item.costPrice)).toBe(70);
 
-    // Shared inventory lives on the ShopProduct row; legacy Product untouched
+    // Shared inventory lives on the ShopProduct row
     const p = testPrisma();
-    expect(Number(((await p.shopProduct.findUnique({ where: { id: "sp1" } })) as any).stockQuantity)).toBe(98);
-    expect(Number(((await p.product.findUnique({ where: { id: "ptest1" } })) as any).stockQuantity)).toBe(100);
+    expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(98);
 
     // Cancel hands the stock back
     const cancel = await app.request(`/api/store/orders/${order.id}/cancel`, {
@@ -160,21 +158,62 @@ describe("storefront (global online identity on core backend)", () => {
     expect(Number(((await p.shopProduct.findUnique({ where: { id: "sp1" } })) as any).stockQuantity)).toBe(100);
   });
 
+  it("online checkout crossing the threshold opens one alert; cancelling resolves it", async () => {
+    const p = testPrisma();
+    // sp1 starts at 6 with threshold 5, so a qty-2 sale crosses below it.
+    await p.shopProduct.update({ where: { id: "sp1" }, data: { stockQuantity: 6, lowStockThreshold: 5 } });
+    const reg = await registerGlobal({}, "9876543290", "alerts@online.test");
+    expect(reg.status).toBe(201);
+    const token = ((await reg.json()) as any).accessToken as string;
+
+    const res = await app.request("/api/store/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 2 }], fulfilment: "pickup" }),
+    });
+    expect(res.status).toBe(201);
+    const order = ((await res.json()) as any).order;
+    expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(4);
+
+    const alerts = await p.stockAlert.findMany({ where: { shopId: "shop_test", shopProductId: "sp1", resolvedAt: null } });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.nameSnapshot).toBe("Test Prod 1");
+    expect(alerts[0]!.unit).toBe("pcs");
+    expect(Number(alerts[0]!.threshold)).toBe(5);
+    expect(Number(alerts[0]!.stockQuantity)).toBe(4);
+    expect(await p.stockAlert.count()).toBe(1);
+
+    const cancel = await app.request(`/api/store/orders/${order.id}/cancel`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(cancel.status).toBe(200);
+    expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(6);
+    expect((await p.stockAlert.findUniqueOrThrow({ where: { id: alerts[0]!.id } })).resolvedAt).not.toBeNull();
+    expect(await p.stockAlert.count({ where: { shopId: "shop_test", shopProductId: "sp1", resolvedAt: null } })).toBe(0);
+  });
+
   it("one account orders from two shops; myOrders spans both", async () => {
     const p = testPrisma();
     await p.shop.create({ data: { id: "shop_two", code: "GB-TEST-2", name: "Second Shop", isOnlineEnabled: true } });
-    await p.product.create({
-      data: { id: "p2online", shopId: "shop_two", name: "Second Prod", category: "Test", price: 50, costPrice: 30, stockQuantity: 100, lowStockThreshold: 5, isOnline: true } as any,
+    await p.masterProduct.create({
+      data: { id: "mp2online", name: "Second Prod", category: "Test", unit: "pcs", basePrice: 50, isActive: true },
+    });
+    await p.shopProduct.create({
+      data: {
+        id: "sp2online", shopId: "shop_two", masterProductId: "mp2online",
+        shopPrice: 50, costPrice: 30, stockQuantity: 100, lowStockThreshold: 5, isOnline: true,
+      },
     });
     const reg = await registerGlobal({}, "9876543220", "two@online.test");
     const token = ((await reg.json()) as any).accessToken as string;
     const auth = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
 
-    for (const [shopId, productId, qty] of [["shop_test", "ptest1", 1], ["shop_two", "p2online", 2]] as const) {
+    for (const [shopId, shopProductId, qty] of [["shop_test", "sp1", 1], ["shop_two", "sp2online", 2]] as const) {
       const r = await app.request("/api/store/orders", {
         method: "POST",
         headers: auth,
-        body: JSON.stringify({ shopId, items: [{ productId, qty }], fulfilment: "pickup" }),
+        body: JSON.stringify({ shopId, items: [{ shopProductId, qty }], fulfilment: "pickup" }),
       });
       expect(r.status).toBe(201);
     }
@@ -203,18 +242,18 @@ describe("storefront (global online identity on core backend)", () => {
       });
 
     // No shopId in a global account's request
-    const noShop = await auth({ items: [{ productId: "ptest1", qty: 1 }], fulfilment: "pickup" });
+    const noShop = await auth({ items: [{ shopProductId: "sp1", qty: 1 }], fulfilment: "pickup" });
     expect(noShop.status).toBe(400);
     expect(((await noShop.json()) as any).code).toBe("SHOP_REQUIRED");
 
-    // ptest2 is not online
-    const bad = await auth({ shopId: "shop_test", items: [{ productId: "ptest2", qty: 1 }], fulfilment: "pickup" });
+    // sp2 is not online
+    const bad = await auth({ shopId: "shop_test", items: [{ shopProductId: "sp2", qty: 1 }], fulfilment: "pickup" });
     expect(bad.status).toBe(409);
 
     // Min order enforced per shop
     const p = testPrisma();
     await p.shop.update({ where: { id: "shop_test" }, data: { minOrderAmount: 1000 } });
-    const min = await auth({ shopId: "shop_test", items: [{ productId: "ptest1", qty: 1 }], fulfilment: "pickup" });
+    const min = await auth({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 1 }], fulfilment: "pickup" });
     expect(min.status).toBe(422);
   });
 
@@ -227,7 +266,7 @@ describe("storefront (global online identity on core backend)", () => {
     const created = await app.request("/api/store/orders", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenA}` },
-      body: JSON.stringify({ shopId: "shop_test", items: [{ productId: "ptest1", qty: 1 }], fulfilment: "pickup" }),
+      body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 1 }], fulfilment: "pickup" }),
     });
     const orderId = ((await created.json()) as any).order.id;
 
@@ -245,14 +284,14 @@ describe("storefront (global online identity on core backend)", () => {
     expect(((await mine.json()) as any).order.status).toBe("cancelled");
 
     // Stock restored by cancel
-    const prod = await testPrisma().product.findUnique({ where: { id: "ptest1" } });
+    const prod = await testPrisma().shopProduct.findUnique({ where: { id: "sp1" } });
     expect(Number((prod as any).stockQuantity)).toBe(100);
 
     // Staff confirms another fresh order through the status flow
     const fresh = await app.request("/api/store/orders", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenA}` },
-      body: JSON.stringify({ shopId: "shop_test", items: [{ productId: "ptest1", qty: 1 }], fulfilment: "pickup" }),
+      body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 1 }], fulfilment: "pickup" }),
     });
     const freshId = ((await fresh.json()) as any).order.id;
     const staff = await login(app, "staff@test.local", "staffpass1");
@@ -262,5 +301,65 @@ describe("storefront (global online identity on core backend)", () => {
       body: JSON.stringify({ status: "confirmed" }),
     });
     expect(st.status).toBe(200);
+  });
+
+  it("rejects an unknown/legacy-style productId line; shopProductId-only checkout decrements ShopProduct", async () => {
+    const p = testPrisma();
+    // "ptest1" no longer exists: a legacy-only cart has no row to resolve.
+    const reg = await registerGlobal({}, "9876543270", "legacy@online.test");
+    expect(reg.status).toBe(201);
+    const token = ((await reg.json()) as any).accessToken as string;
+    const post = (items: unknown[]) => app.request("/api/store/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ shopId: "shop_test", items, fulfilment: "pickup" }),
+    });
+
+    const legacy = await post([{ productId: "ptest1", qty: 1 }]);
+    expect(legacy.status).toBe(400);
+    expect(((await legacy.json()) as any).code).toBe("VALIDATION");
+    expect(await p.order.count({ where: { shopId: "shop_test" } })).toBe(0);
+    expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(100);
+
+    const ok = await post([{ shopProductId: "sp1", qty: 2 }]);
+    expect(ok.status).toBe(201);
+    const order = ((await ok.json()) as any).order;
+    expect(order.items[0].shopProductId).toBe("sp1");
+    expect(order.items[0].productId).toBeUndefined();
+    expect(await p.order.count({ where: { shopId: "shop_test" } })).toBe(1);
+    expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(98);
+  });
+
+  it("category listing advertises only online ShopProduct categories from MasterProduct", async () => {
+    const p = testPrisma();
+    await p.masterProduct.update({ where: { id: "mp1" }, data: { category: "FromMaster" } });
+    // sp2 stays offline, so its master category must not be advertised.
+    await p.masterProduct.update({ where: { id: "mp2" }, data: { category: "OfflineOnly" } });
+
+    const res = await app.request("/api/store/shops/shop_test");
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.categories).toContain("FromMaster");
+    expect(data.categories).not.toContain("OfflineOnly");
+  });
+
+  it("analytics top products are keyed by shopProductId", async () => {
+    const reg = await registerGlobal({}, "9876543280", "analytics@online.test");
+    expect(reg.status).toBe(201);
+    const token = ((await reg.json()) as any).accessToken as string;
+    const created = await app.request("/api/store/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 1 }], fulfilment: "pickup" }),
+    });
+    expect(created.status).toBe(201);
+
+    const staff = await login(app, "staff@test.local", "staffpass1");
+    const summary = await app.request("/api/analytics/summary?preset=7d", { headers: authHeaders(staff) });
+    expect(summary.status).toBe(200);
+    const data = (await summary.json()) as any;
+    expect(data.topProducts.length).toBe(1);
+    expect(data.topProducts[0].shopProductId).toBe("sp1");
+    expect(data.topProducts[0].productId).toBeUndefined();
   });
 });

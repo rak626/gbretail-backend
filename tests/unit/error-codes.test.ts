@@ -12,7 +12,7 @@ async function body(res: Response): Promise<Record<string, unknown>> {
 
 describe("error responses carry a stable code", () => {
   it("missing auth token → 401 UNAUTHORIZED", async () => {
-    const res = await app.request("/api/products");
+    const res = await app.request("/api/shop-products");
     expect(res.status).toBe(401);
     expect(await body(res)).toMatchObject({ error: "Unauthorized — missing token", code: "UNAUTHORIZED" });
   });
