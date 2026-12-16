@@ -1,4 +1,5 @@
-// Node entry — local dev & Docker only. NOT bundled for Workers (see worker.ts).
+// Node entry — local dev, Docker and the Vercel Container runtime.
+// NOT bundled for Workers (see worker.ts).
 import "dotenv/config";
 import { serve } from "@hono/node-server";
 import app from "./app.js";
