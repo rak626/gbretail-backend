@@ -1,13 +1,13 @@
-# gbretail-backend — Hono (Edge, Lightweight)
+# gbretail-backend — Hono API
 
 Core system for GB Retail. Two frontends talk to it (same tables, same inventory):
 - `gbretail-pos` (local shop machine, staff billing) → authed `/api/*`
 - `gbretail-online` (customer storefront) → public `/api/store/*` (channel=online)
 
-Standalone backend extracted from `gbretail-pos`. Deploy edge-first, keep running without VM babysitting.
+Standalone backend extracted from `gbretail-pos`. Production runs as a stateless Vercel Container; the POS proxies `/api/*` to it server-side so auth cookies stay first-party. Cloudflare Workers remain a legacy/optional runtime.
 
 ## Stack
-- **Runtime:** Hono 4.x — runs on Cloudflare Workers, Vercel Edge, Node (via `@hono/node-server`)
+- **Runtime:** Hono 4.x — Vercel Container (production), Node via `@hono/node-server` (local/dev), Cloudflare Workers (legacy)
 - **DB:** Prisma 7 + Neon HTTP (`@prisma/adapter-neon`) for edge, `pg` + `@prisma/adapter-pg` for local Node
 - **DB URL modes:**
   - Local Node: `postgresql://postgres:postgres@localhost:5432/gbretail`
@@ -38,7 +38,15 @@ npm run dev:edge     # Wrangler :8787 (edge isolate, src/worker.ts)
 
 ## Deploy
 
-### Cloudflare Workers (recommended — lightweight, never sleeps)
+### Vercel Container (production)
+
+The `gbretail-backend-api` Vercel project builds `Dockerfile.vercel`, generates the Prisma client during the build, and runs `npm start` on `$PORT`. The container is stateless: `DATABASE_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `USE_NEON`, `NODE_ENV` and `CORS_ORIGIN` (including the POS origin) come from Vercel env vars. Migrations and seed run from the CLI, not from the image.
+
+```bash
+vercel --prod
+```
+
+### Cloudflare Workers (legacy / optional)
 ```bash
 wrangler secret put DATABASE_URL   # Neon URL
 wrangler deploy
@@ -67,4 +75,4 @@ All routes under `/api`:
 
 SUPER_ADMIN shop scoping: `x-shop-id` header (merged in requireAuth) or `?shopId=` query.
 
-Frontend: set `NEXT_PUBLIC_API_URL=http://localhost:4000` (dev) or `https://gbretail-backend.<workers>.dev` (prod).
+Frontend: local dev sets `NEXT_PUBLIC_API_URL=http://localhost:4000`; production leaves it unset so `/api/*` stays same-origin and the POS rewrites those requests to the backend container (`https://gbretail-backend-api.vercel.app`).
