@@ -56,6 +56,14 @@ wrangler secret put DATABASE_URL   # Neon URL
 wrangler deploy
 ```
 
+`gbretail-backend` on Cloudflare is legacy: production traffic now goes to the
+Vercel container. It should be retired once `wrangler` is authenticated:
+
+```bash
+npx wrangler deployments list gbretail-backend
+npx wrangler delete gbretail-backend
+```
+
 ### Vercel Edge
 Set `DATABASE_URL=prisma://...` (Accelerate) and `USE_NEON=0`, then `vercel deploy`.
 

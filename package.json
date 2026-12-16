@@ -2,20 +2,6 @@
   "name": "@gbretail/backend",
   "version": "1.1.0",
   "type": "module",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    },
-    "./app": {
-      "types": "./dist/app.d.ts",
-      "import": "./dist/app.js"
-    }
-  },
-  "files": [
-    "dist",
-    "prisma"
-  ],
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "dev:edge": "wrangler dev --port 8787",
