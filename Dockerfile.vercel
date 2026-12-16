@@ -1,0 +1,25 @@
+# Standalone Hono API container for Vercel's Container runtime.
+# Stateless: no data or secrets are baked into the image; both come from env.
+FROM node:24-alpine
+
+WORKDIR /app
+
+# Install with devDependencies so Prisma CLI and TypeScript are available for the build.
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY prisma ./prisma
+COPY prisma.config.ts tsconfig.json tsconfig.build.json tsconfig.check.json ./
+COPY src ./src
+
+# Prisma's config resolves DATABASE_URL even though generate never connects.
+# Use a throwaway build-time URL; the real URL is injected at runtime only.
+ARG BUILD_DATABASE_URL=postgresql://placeholder:placeholder@localhost:5432/placeholder?schema=public
+RUN DATABASE_URL="$BUILD_DATABASE_URL" npx prisma generate && npm run build
+
+# Vercel injects PORT; keep a predictable default for local container runs.
+ENV NODE_ENV=production
+ENV PORT=4000
+EXPOSE 4000
+
+CMD ["npm", "start"]

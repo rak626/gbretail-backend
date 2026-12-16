@@ -37,7 +37,7 @@ export function createApp() {
 
   // Fail closed in production if secrets are missing or still the dev defaults.
   // This must run per request (after c.env is applied) and live here, not only
-  // in the Node/Worker entrypoints — the Vercel mount imports ./app directly.
+  // in the Node/Worker entrypoints — a container runtime may import ./app directly.
   app.use("*", async (c, next) => {
     try {
       assertProductionSecrets();

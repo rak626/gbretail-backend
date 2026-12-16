@@ -10,3 +10,5 @@ coverage
 
 # npm pack output (release artifacts)
 *.tgz
+.vercel
+.env*
