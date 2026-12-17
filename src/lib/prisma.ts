@@ -62,7 +62,7 @@ function createPrismaClient(): PrismaClient {
 
   if (!connectionString) {
     // Fail fast with a message that toAppError() maps to 503 DB_NOT_CONFIGURED.
-    throw new Error("DATABASE_URL not set — set it in .env (Node) or wrangler secret (Workers)");
+    throw new Error("DATABASE_URL not set — set it in .env");
   }
 
   // Prisma Accelerate (prisma://) — no adapter
@@ -72,16 +72,16 @@ function createPrismaClient(): PrismaClient {
     });
   }
 
-  // Neon HTTP for edge only: explicit USE_NEON=1, or neon.tech URL *in a Worker*.
+  // Neon HTTP when explicitly requested: USE_NEON=1.
   // In Node, pg TCP works against Neon pooled URLs — don't force HTTP/fetch there.
-  const useNeon = config.useNeon || (config.isWorker && connectionString.toLowerCase().includes("neon.tech"));
+  const useNeon = config.useNeon;
   if (useNeon) {
     const wsCtor = getWebSocketCtor();
     if (wsCtor) {
       try {
         neonConfig.webSocketConstructor = wsCtor;
       } catch {
-        // ignore in Workers where assignment is unnecessary — fetch path used
+        // ignore when the fetch path is used
       }
     }
     const adapter = new PrismaNeon({ connectionString });
@@ -110,8 +110,8 @@ function createPrismaClient(): PrismaClient {
 
 function getPrisma(): PrismaClient {
   const url = config.databaseUrl ?? "";
-  // Recreate when DATABASE_URL changes (Workers per-request env via applyEnv).
-  // Disconnect the stale client fire-and-forget so pools don't leak per isolate.
+  // Recreate when DATABASE_URL changes (applyEnv can override it per test).
+  // Disconnect the stale client fire-and-forget so pools don't leak.
   if (!globalForPrisma.prisma || globalForPrisma.prismaUrl !== url) {
     const stale = globalForPrisma.prisma;
     if (stale) {
@@ -132,7 +132,7 @@ export async function disconnectPrisma(): Promise<void> {
   }
 }
 
-// Lazy proxy so Workers bindings applied per-request (applyEnv) are honored,
+// Lazy proxy so env applied via applyEnv is honored,
 // and missing DATABASE_URL fails at query time (503) instead of import time.
 export const prisma: PrismaClient = new Proxy({} as PrismaClient, {
   get(_target, prop, receiver) {

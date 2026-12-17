@@ -4,7 +4,6 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "dev:edge": "wrangler dev --port 8787",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.check.json",
     "start": "node dist/index.js",
@@ -43,7 +42,6 @@
     "tsx": "^4.23.15",
     "typescript": "^5",
     "typescript-eslint": "^8.74.0",
-    "vitest": "^3.2.7",
-    "wrangler": "^3.110.3"
+    "vitest": "^3.2.7"
   }
 }
