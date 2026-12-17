@@ -46,10 +46,22 @@ The `gbretail-backend-api` Vercel project builds `Dockerfile.vercel`, generates 
 vercel --prod
 ```
 
+Runtime env must be set on the Vercel project for **Production**. Preview builds
+do not inherit those values: a backend preview needs its own `DATABASE_URL`,
+JWT secrets, `USE_NEON`, `NODE_ENV` and `CORS_ORIGIN`, or it will fail at runtime.
+
 ### Cloudflare Workers (legacy / optional)
 ```bash
 wrangler secret put DATABASE_URL   # Neon URL
 wrangler deploy
+```
+
+`gbretail-backend` on Cloudflare is legacy: production traffic now goes to the
+Vercel container. It should be retired once `wrangler` is authenticated:
+
+```bash
+npx wrangler deployments list gbretail-backend
+npx wrangler delete gbretail-backend
 ```
 
 ### Vercel Edge
