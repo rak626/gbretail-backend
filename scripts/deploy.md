@@ -3,21 +3,27 @@
 ## Production topology (current)
 
 ```
-browser ──► https://gbretail-pos-web.vercel.app        (Vercel, one project)
+browser ──► https://gbretail-pos-web.vercel.app        (Vercel, Next.js POS)
              ├── /            Next.js POS UI
-             └── /api/*       Hono API mounted in the same deployment
-                              → Neon Postgres (HTTP driver, USE_NEON=1)
+             └── /api/*       Next rewrites server-side to
+                              https://gbretail-backend-api.vercel.app
+                              (standalone Hono container)
+                                  → Neon Postgres (USE_NEON=1)
 ```
 
-The API is a **package inside the POS project** (`@gbretail/backend`), so there is
-exactly one origin, one Vercel login, and no cross-site cookie problem. The
-Cloudflare Worker (`gbretail-backend.<sub>.workers.dev`) stays deployed as the
-**free fallback**: set `API_PROXY_TARGET` on the POS project and the existing
-rewrite forwards `/api/*` to it.
+The API runs in its own Vercel container project, `gbretail-backend-api`. The
+POS sets `API_PROXY_TARGET` to that origin (Production and Preview) and rewrites
+`/api/*` to it, so auth cookies stay first-party on the POS origin. In
+development, set `NEXT_PUBLIC_API_URL=http://localhost:4000` instead; never set
+that value on Vercel. `next.config.ts` fails the production build if neither
+variable is present.
+
+The old in-project mount (`@gbretail/backend/app` via `src/app/api/[...path]/
+route.ts`) and the Cloudflare Worker are retired; both are kept out of the
+active path.
 
 ## Prerequisites
-- Vercel account + `npx vercel login` (hosts the POS **and** the API)
-- Cloudflare account + `npx wrangler login` (optional — only for the Worker fallback)
+- Vercel account with access to the `gbretail-pos-web` and `gbretail-backend-api` projects
 - Neon Postgres (free tier OK) — use the pooled/HTTP URL with `USE_NEON=1`
 - Optional: custom domains — free `*.vercel.app` URLs work without one
 
@@ -34,35 +40,30 @@ rewrite forwards `/api/*` to it.
 > has `.vercelignore` (`.env`, `.env.*`) and its `build` script runs
 > `scripts/check-client-bundle.mjs`, which fails the build if any absolute
 > localhost URL reaches `.next/static`. Never set `NEXT_PUBLIC_API_URL` on the
-> Vercel project — same origin is the production configuration.
-
-Since backend `v1.0.1`, the mounted Hono app also fails closed **per request**
-when `NODE_ENV=production` and the JWT secrets are missing/dev defaults; the
-Worker entrypoint still has its own guard.
+> Vercel project — the rewrite handles `/api/*` on the same origin.
 
 ## Step 1: Configure environment variables
 
-### Backend (.env or wrangler secrets)
+### Backend container (`gbretail-backend-api`, Vercel Production)
 ```bash
-# Required
 DATABASE_URL=postgresql://user:pass@host/dbname?sslmode=require
 JWT_ACCESS_SECRET=<strong-random-min-32-chars>
 JWT_REFRESH_SECRET=<different-strong-random-min-32-chars>
-
-# CORS — include all production frontend origins
-CORS_ORIGIN=https://shop1.yourdomain.com,https://shop2.yourdomain.com,https://shop3.yourdomain.com,https://online.yourdomain.com
-
-# Node environment
+CORS_ORIGIN=https://gbretail-pos-web.vercel.app
+USE_NEON=1
 NODE_ENV=production
 ```
 
-For Cloudflare Workers:
+Preview builds do not inherit Production values; a backend preview needs its own
+`DATABASE_URL`, JWT secrets, `USE_NEON`, `NODE_ENV` and `CORS_ORIGIN`.
+
+### POS (`gbretail-pos-web`, Vercel Production + Preview)
 ```bash
-wrangler secret put DATABASE_URL
-wrangler secret put JWT_ACCESS_SECRET
-wrangler secret put JWT_REFRESH_SECRET
-wrangler var put CORS_ORIGIN   # comma-separated origins
+API_PROXY_TARGET=https://gbretail-backend-api.vercel.app
 ```
+`NEXT_PUBLIC_API_URL` must be **unset** on Vercel. POS preview deployments proxy
+to the production backend, so treat a preview as having write access to
+production data.
 
 ## Step 2: Apply database migrations
 
@@ -72,7 +73,8 @@ npx prisma generate
 npx prisma migrate deploy
 ```
 
-This applies all 8 migrations (baseline → online storefront → hardening → batch/expiry → MasterProduct/ShopProduct).
+This applies all migrations from `prisma/migrations/` (baseline → online
+storefront → hardening → batch/expiry → MasterProduct/ShopProduct).
 
 ## Step 3: Seed initial data
 
@@ -80,102 +82,39 @@ This applies all 8 migrations (baseline → online storefront → hardening → 
 npx tsx prisma/seed.ts
 ```
 
-This creates:
-- 3 shops: GB-SHOP-1001 (Main Bazaar), GB-SHOP-1002 (East End), GB-SHOP-1003 (West Side)
-- Each shop: 2 counters, 25 products, 2 batches per product (staggered expiry: 5-day + 45-day)
-- Users: super@gbretail.local + owner/staff per shop (passwords from SEED_* env vars)
-
-> **Production:** set strong `SEED_SUPER_PASSWORD` / `SEED_OWNER_PASSWORD` /
-> `SEED_STAFF_PASSWORD` *before* seeding. The defaults (`super123` / `owner123` /
-> `staff123`) must never reach a production database.
-
-## Step 4: Publish the API package (when the API changes)
-
-The POS project consumes the backend as a release tarball, so every backend
-change needs a new release:
+## Step 4: Deploy backend, then POS
 
 ```bash
-cd gbretail-backend
-npm run build
-npm pack                       # honours .npmignore -> ships dist/ + prisma/
-gh release create v1.0.1 gbretail-backend-1.0.1.tgz \
-  --repo rak626/gbretail-backend --title "v1.0.1" --notes "API package"
+cd gbretail-backend && vercel --prod          # gbretail-backend-api
+cd ../gbretail-pos && vercel --prod           # gbretail-pos-web
 ```
 
-Then point the POS at the new tarball:
+Deploy the backend first so the rewrite target is live when the POS build is
+created (the target is resolved at build time).
+
+Verify: `curl https://gbretail-backend-api.vercel.app/api/health` and
+`curl https://gbretail-pos-web.vercel.app/api/health` should both be `200`.
+For authenticated verification of the rewrite (cookies, refresh), run
+`npm run smoke:proxy` in `gbretail-pos` with `SMOKE_EMAIL` / `SMOKE_PASSWORD`
+set to a real account.
+
+## Monitoring and rollback
+
+- Health: `GET /api/health` on both origins.
+- If the POS rewrite breaks, repoint `API_PROXY_TARGET` and redeploy the POS;
+  no backend redeploy is needed.
+- If the backend container is bad, redeploy the last known-good `gbretail-backend-api`
+  deployment from the Vercel dashboard; the POS keeps its current target.
+
+## Cloudflare Worker (legacy — retire, do not deploy)
+
+`gbretail-backend` on Cloudflare is obsolete: production traffic goes to the
+Vercel container. Once `wrangler` is authenticated, remove the live worker:
+
 ```bash
-cd gbretail-pos
-npm i https://github.com/rak626/gbretail-backend/releases/download/v1.0.1/gbretail-backend-1.0.1.tgz
+npx wrangler deployments list gbretail-backend
+npx wrangler delete gbretail-backend
 ```
 
-## Step 5: Deploy the POS (UI + API)
-
-```bash
-cd gbretail-pos
-npx vercel link --yes --project gbretail-pos-web
-npx vercel deploy --prod --yes
-```
-
-Production environment variables on the Vercel project:
-
-| Variable | Value |
-|---|---|
-| `DATABASE_URL` | Neon pooled URL (`?schema=public`) |
-| `JWT_ACCESS_SECRET` / `JWT_REFRESH_SECRET` | strong random secrets (32+ chars) |
-| `USE_NEON` | `1` (HTTP driver — no TCP in a serverless function) |
-| `NODE_ENV` | `production` |
-| `CORS_ORIGIN` | the POS origin (only matters for the Worker fallback) |
-| `NEXT_PUBLIC_API_URL` | **unset** — the API is same-origin, so client calls use relative `/api/*` URLs |
-| `API_PROXY_TARGET` | **unset** — set it only to fall back to the Worker |
-
-### Worker fallback (optional, free)
-
-The Worker keeps the same API on Cloudflare's edge (~50 ms cold start):
-```bash
-cd gbretail-backend
-npx wrangler deploy
-```
-To use it, set `API_PROXY_TARGET=https://gbretail-backend.<sub>.workers.dev`
-on the Vercel project and redeploy — the rewrite forwards `/api/*` there.
-Note the Worker and the Vercel deployment use **separate JWT secrets**, so a
-fallback switch invalidates in-flight sessions (staff log in again).
-
-### Online storefront (customer-facing)
-```bash
-cd gbretail-online
-NEXT_PUBLIC_API_URL=https://gbretail-backend.yourdomain.com npm run build
-vercel deploy --prod   # or your preferred host
-```
-
-## Step 6: Verify
-
-- [ ] POS origin health: `GET https://gbretail-pos-web.vercel.app/api/health` → `{ status: "ok", db: "connected" }`
-- [ ] Login sets **two** `Set-Cookie` headers (`accessToken` + `refreshToken`) — one means refresh is broken
-- [ ] `POST /api/auth/refresh` with the cookie jar → 200
-- [ ] All 3 shops visible: `GET /api/shops` (as SUPER_ADMIN)
-- [ ] POS loads at each shop device, can browse catalog
-- [ ] Test sale creates order and decrements stock
-- [ ] Test batch restock with expiry date
-- [ ] Test inter-shop transfer request → approve → receive
-- [ ] Receipt printing shows shop GSTIN/UPI/receipt name
-
-## Step 7: Per-shop configuration (via backend API or dashboard)
-
-For each shop, configure via `PATCH /api/shops/:id`:
-- `isOnlineEnabled` — enable online ordering
-- `pickupEnabled` / `deliveryEnabled` — fulfilment options
-- `deliveryFee`, `freeDeliveryAbove`, `minOrderAmount` — online pricing
-- `receiptName`, `gstin`, `upiId`, `phone`, `receiptFooter` — receipt identity
-
-## Rollback
-
-If a migration fails:
-```bash
-npx prisma migrate resolve --rolled-back <migration-name>
-npx prisma migrate deploy
-```
-
-If seed needs re-run (after truncating):
-```bash
-npx tsx prisma/seed.ts
-```
+`wrangler.toml`, `src/worker.ts`, the `dev:edge` script and the `wrangler`
+devDependency are retained only for local edge debugging; do not deploy them.
