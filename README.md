@@ -50,9 +50,8 @@ do not inherit those values: a backend preview needs its own `DATABASE_URL`,
 JWT secrets, `USE_NEON`, `NODE_ENV` and `CORS_ORIGIN`, or it will fail at runtime.
 
 ### Cloudflare Workers (retired)
-The Cloudflare Worker is retired; production traffic goes to the Vercel
-container. If the old `gbretail-backend` Worker is still deployed, delete it
-from the Cloudflare dashboard (or `npx wrangler@3 delete --name gbretail-backend`).
+The Cloudflare Worker has been deleted; production traffic goes to the Vercel
+container.
 
 ### Vercel Edge
 Set `DATABASE_URL=prisma://...` (Accelerate) and `USE_NEON=0`, then `vercel deploy`.

@@ -108,10 +108,5 @@ set to a real account.
 
 ## Cloudflare Worker (retired)
 
-`gbretail-backend` on Cloudflare is obsolete: production traffic goes to the
-Vercel container, and the Worker code has been removed from this repo. If the
-old Worker is still deployed, delete it from the Cloudflare dashboard:
-
-```bash
-npx wrangler@3 delete --name gbretail-backend
-```
+`gbretail-backend` on Cloudflare has been deleted: production traffic goes to
+the Vercel container, and the Worker code has been removed from this repo.
