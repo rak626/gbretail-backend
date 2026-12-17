@@ -106,15 +106,12 @@ set to a real account.
 - If the backend container is bad, redeploy the last known-good `gbretail-backend-api`
   deployment from the Vercel dashboard; the POS keeps its current target.
 
-## Cloudflare Worker (legacy — retire, do not deploy)
+## Cloudflare Worker (retired)
 
 `gbretail-backend` on Cloudflare is obsolete: production traffic goes to the
-Vercel container. Once `wrangler` is authenticated, remove the live worker:
+Vercel container, and the Worker code has been removed from this repo. If the
+old Worker is still deployed, delete it from the Cloudflare dashboard:
 
 ```bash
-npx wrangler deployments list gbretail-backend
-npx wrangler delete gbretail-backend
+npx wrangler@3 delete --name gbretail-backend
 ```
-
-`wrangler.toml`, `src/worker.ts`, the `dev:edge` script and the `wrangler`
-devDependency are retained only for local edge debugging; do not deploy them.

@@ -1,7 +1,7 @@
 // Central configuration — single source for env parsing
-// Works in Node (process.env) and Workers (c.env bindings via applyEnv).
+// Reads process.env; applyEnv can override values (tests and per-request c.env).
 // NOTE: dotenv is loaded in src/index.ts (Node entry) and prisma.config.ts (CLI)
-// only — never import it here or it gets bundled into Workers.
+// only — never import it here.
 
 export type EnvBindings = Record<string, string | undefined>;
 
@@ -52,7 +52,7 @@ function parseBcryptRounds(): number {
   return Math.min(14, Math.max(8, raw));
 }
 
-// Use getters so applyEnv(c.env) per-request is reflected live in Workers.
+// Use getters so applyEnv overrides are reflected immediately.
 export const config = {
   get port() { return parsePort(); },
   get nodeEnv() { return env("NODE_ENV", "development")!; },
@@ -61,7 +61,6 @@ export const config = {
   get corsOrigins() { return parseOrigins(); },
   get tz() { return env("TZ", "Asia/Kolkata")!; },
   get isProduction() { return env("NODE_ENV") === "production"; },
-  get isWorker() { return env("WORKER") === "1" || env("CF_WORKER") === "1"; },
   get jwtAccessSecret() { return env("JWT_ACCESS_SECRET", DEV_ACCESS)!; },
   get jwtRefreshSecret() { return env("JWT_REFRESH_SECRET", DEV_REFRESH)!; },
   get jwtAccessExpiresIn() { return parseExpiresIn(env("JWT_ACCESS_EXPIRES_IN", "15m")!, "15m"); },

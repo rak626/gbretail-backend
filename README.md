@@ -33,7 +33,6 @@ npm run typecheck    # src + prisma + scripts
 npm run build        # tsc -p tsconfig.build.json -> dist/
 npm start            # node dist/index.js (run build first)
 npm run dev          # Node :4000 via @hono/node-server
-npm run dev:edge     # Wrangler :8787 (edge isolate, src/worker.ts)
 ```
 
 ## Deploy
@@ -50,19 +49,10 @@ Runtime env must be set on the Vercel project for **Production**. Preview builds
 do not inherit those values: a backend preview needs its own `DATABASE_URL`,
 JWT secrets, `USE_NEON`, `NODE_ENV` and `CORS_ORIGIN`, or it will fail at runtime.
 
-### Cloudflare Workers (legacy / optional)
-```bash
-wrangler secret put DATABASE_URL   # Neon URL
-wrangler deploy
-```
-
-`gbretail-backend` on Cloudflare is legacy: production traffic now goes to the
-Vercel container. It should be retired once `wrangler` is authenticated:
-
-```bash
-npx wrangler deployments list gbretail-backend
-npx wrangler delete gbretail-backend
-```
+### Cloudflare Workers (retired)
+The Cloudflare Worker is retired; production traffic goes to the Vercel
+container. If the old `gbretail-backend` Worker is still deployed, delete it
+from the Cloudflare dashboard (or `npx wrangler@3 delete --name gbretail-backend`).
 
 ### Vercel Edge
 Set `DATABASE_URL=prisma://...` (Accelerate) and `USE_NEON=0`, then `vercel deploy`.
