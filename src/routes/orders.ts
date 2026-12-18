@@ -3,16 +3,18 @@ import { prisma } from "../lib/prisma.js";
 import { computeDueDate, generateOrderNumber, startOfDay, endOfDay } from "../lib/utils.js";
 import { normalizePhone } from "../lib/normalize.js";
 import { toAppError, AppError } from "../lib/errors.js";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAuth, requireOfflineRole } from "../middleware/auth.js";
 import { getShopScope } from "../lib/shopScope.js";
 import { resolveStaffCounter } from "../lib/staffCounter.js";
 import { round2, parseMoney, dec, MAX_MONEY } from "../lib/money.js";
 import { getIdempotencyKey, isValidIdempotencyKey, fingerprint } from "../lib/idempotency.js";
 import { recordStockTransition, resolveOpenAlerts } from "../lib/stockAlerts.js";
+import { restoreOrderItemStock } from "../lib/stock.js";
 
 const orders = new Hono();
 
 orders.use("*", requireAuth as any);
+orders.use("*", requireOfflineRole as any);
 
 // Per-shop sequential bill numbers via ShopOrderSeq (atomic increment, no races).
 // Format: ORD-YYYYMMDD-<SHOP4>-<NNNN> e.g. ORD-20250115-EF12-0042.
@@ -716,17 +718,10 @@ orders.patch("/:id/status", async (c) => {
         await tx.order.update({ where: { id }, data: { status: "cancelled" } });
         const restoredIds = new Set<string>();
         for (const it of existing.items ?? []) {
-          if (!it.isCustom) {
-            const qty = Number(it.quantity ?? it.weight ?? 0);
-            if (qty > 0 && it.shopProductId) {
-              const spid = String(it.shopProductId);
-              await tx.shopProduct.updateMany({ where: { id: spid }, data: { stockQuantity: { increment: qty } } });
-              if (it.shopProductBatchId) {
-                await tx.shopProductBatch.update({ where: { id: it.shopProductBatchId }, data: { quantity: { increment: qty } } });
-              }
-              restoredIds.add(spid);
-            }
-          }
+          // Exact FEFO restore when the order recorded its batch split;
+          // legacy rows fall back to the single stored batch id.
+          const restored = await restoreOrderItemStock(tx, it);
+          if (restored) restoredIds.add(restored);
         }
         for (const spid of restoredIds) {
           const sp = await tx.shopProduct.findUnique({ where: { id: spid }, select: { stockQuantity: true, lowStockThreshold: true } });

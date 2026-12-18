@@ -1,11 +1,12 @@
 import { Hono } from "hono";
 import { prisma } from "../lib/prisma.js";
-import { requireAuth, requireRole } from "../middleware/auth.js";
+import { requireAuth, requireOfflineRole, requireRole } from "../middleware/auth.js";
 import { hashPassword } from "../lib/auth.js";
 
 const users = new Hono();
 
 users.use("*", requireAuth as any);
+users.use("*", requireOfflineRole as any);
 
 // GET /api/users?shopId= — SUPER_ADMIN sees all, SHOP_OWNER sees own shop staff/owners
 users.get("/", async (c) => {
@@ -65,9 +66,12 @@ users.post("/", requireRole("SUPER_ADMIN", "SHOP_OWNER") as any, async (c) => {
     if (password.length < 8) return c.json({ error: "Password must be >=8 chars", code: "VALIDATION" }, 400);
     if (name.length > 80) return c.json({ error: "Name too long", code: "VALIDATION" }, 400);
 
-    const allowedRoles = actor.role === "SUPER_ADMIN" ? ["SUPER_ADMIN", "SHOP_OWNER", "STAFF"] : ["STAFF"];
+    const allowedRoles = actor.role === "SUPER_ADMIN" ? ["SUPER_ADMIN", "SHOP_OWNER", "STAFF", "ONLINE_OWNER", "ONLINE_STAFF"] : ["STAFF"];
     if (!allowedRoles.includes(role)) return c.json({ error: `Role not allowed. Allowed: ${allowedRoles.join(",")}`, code: "FORBIDDEN" }, 403);
-    if (role === "SHOP_OWNER" || role === "STAFF") {
+    if (role === "ONLINE_OWNER" || role === "ONLINE_STAFF") {
+      // Brand-level online team: no shop, no counter.
+      shopId = null;
+    } else if (role === "SHOP_OWNER" || role === "STAFF") {
       if (actor.role === "SHOP_OWNER") {
         shopId = actor.shopId;
       }
@@ -166,8 +170,8 @@ users.patch("/:id", async (c) => {
           return c.json({ error: "Owners can only change status of own-shop staff", code: "FORBIDDEN" }, 403);
         }
       } else if (actor.role === "SUPER_ADMIN") {
-        if (targetRole !== "SHOP_OWNER") {
-          return c.json({ error: "Super admin can only change status of shop owners", code: "FORBIDDEN" }, 403);
+        if (targetRole !== "SHOP_OWNER" && targetRole !== "ONLINE_OWNER") {
+          return c.json({ error: "Super admin can only change status of shop owners and online owners", code: "FORBIDDEN" }, 403);
         }
       }
       data.isActive = Boolean(body.isActive);
@@ -178,12 +182,18 @@ users.patch("/:id", async (c) => {
     if (body.role !== undefined) {
       if (actor.role !== "SUPER_ADMIN") return c.json({ error: "Only SUPER_ADMIN can change role", code: "FORBIDDEN" }, 403);
       const r = String(body.role).toUpperCase();
-      if (!["SUPER_ADMIN", "SHOP_OWNER", "STAFF"].includes(r)) return c.json({ error: "Invalid role", code: "VALIDATION" }, 400);
+      if (!["SUPER_ADMIN", "SHOP_OWNER", "STAFF", "ONLINE_OWNER", "ONLINE_STAFF"].includes(r)) return c.json({ error: "Invalid role", code: "VALIDATION" }, 400);
       data.role = r;
     }
     if (body.shopId !== undefined) {
       if (actor.role !== "SUPER_ADMIN") return c.json({ error: "Only SUPER_ADMIN can change shop", code: "FORBIDDEN" }, 403);
       data.shopId = body.shopId ? String(body.shopId) : null;
+    }
+    if (data.role === "ONLINE_OWNER" || data.role === "ONLINE_STAFF") {
+      // Online roles are brand-level: never attached to a shop or counter.
+      data.shopId = null;
+      data.counterId = null;
+      data.canManageInventory = false;
     }
     if (body.canManageInventory !== undefined) {
       // Owner-only: only the SHOP_OWNER can grant/revoke inventory access for

@@ -4,12 +4,13 @@ import { prisma } from "../lib/prisma.js";
 import { normalizePhone, normalizeEmail } from "../lib/normalize.js";
 import { toAppError } from "../lib/errors.js";
 import { startOfDay, addDays } from "../lib/utils.js";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAuth, requireOfflineRole } from "../middleware/auth.js";
 import { parseMoney, dec, MAX_MONEY } from "../lib/money.js";
 
 const customers = new Hono();
 
 customers.use("*", requireAuth as any);
+customers.use("*", requireOfflineRole as any);
 
 // Shop scope: OWNER/STAFF forced to own shop; SUPER_ADMIN may filter by ?shopId / body.shopId or see all.
 // GET /api/customers?q&limit&page&sortBy&sortOrder&hasBalance&includeDeleted&due

@@ -30,7 +30,7 @@ async function upsertUserByEmail(data: {
   email: string;
   name: string;
   passwordHash: string;
-  role: "SUPER_ADMIN" | "SHOP_OWNER" | "STAFF";
+  role: "SUPER_ADMIN" | "SHOP_OWNER" | "STAFF" | "ONLINE_OWNER" | "ONLINE_STAFF";
   shopId: string | null;
 }) {
   const existing = await prisma.user.findFirst({ where: { email: data.email, deletedAt: null } });
@@ -219,6 +219,38 @@ async function main() {
   const shop2 = await seedShop(2, "GB-SHOP-1002", "East End Grocery", "East", "East Street, East End");
   const shop3 = await seedShop(3, "GB-SHOP-1003", "West Side Mart", "West", "West Avenue, West Side");
 
+  // Brand online team: separate accounts, no shop and no counter.
+  const onlineHash = await hash(process.env.SEED_ONLINE_PASSWORD || "online123");
+  await upsertUserByEmail({ email: "online@gbretail.local", name: "Online Owner", passwordHash: onlineHash, role: "ONLINE_OWNER", shopId: null });
+  await upsertUserByEmail({ email: "online-staff@gbretail.local", name: "Online Staff", passwordHash: onlineHash, role: "ONLINE_STAFF", shopId: null });
+
+  // One brand online presence, fulfilled from shop 1 over its physical stock.
+  await prisma.onlineSetting.upsert({
+    where: { id: "main" },
+    update: { isEnabled: true, defaultShopId: shop1.id },
+    create: {
+      id: "main", isEnabled: true, defaultShopId: shop1.id,
+      pickupEnabled: true, deliveryEnabled: true, codEnabled: true, upiEnabled: true,
+      deliveryFee: 0, minOrderAmount: 0, onlineNote: null, avgPrepMinutes: 20,
+    },
+  });
+  await prisma.onlineOrderSeq.upsert({ where: { id: "main" }, update: {}, create: { id: "main", lastNo: 0 } });
+
+  // Brand online catalog: first 12 sellable products, priced 10% over offline.
+  let onlineCount = 0;
+  for (const p of products) {
+    const sell = p.is_loose ? (p.rate_per_kg ?? 0) : (p.price ?? 0);
+    if (sell <= 0 || onlineCount >= 12) continue;
+    onlineCount++;
+    const onlinePrice = round2(sell * 1.1);
+    const listing = { isEnabled: true, price: p.is_loose ? null : onlinePrice, ratePerKg: p.is_loose ? onlinePrice : null };
+    await prisma.onlineListing.upsert({
+      where: { masterProductId: `m_${p.id}` },
+      update: listing,
+      create: { masterProductId: `m_${p.id}`, ...listing },
+    });
+  }
+
   // Now that every listing points at a shared master, drop the per-shop demo
   // masters an older seed left behind. Only unused demo rows are removed.
   const obsoleteIds = products.flatMap((p) => [1, 2, 3].map((shopIndex) => `m${shopIndex}_${p.id}`));
@@ -229,6 +261,7 @@ async function main() {
 
   const pwSource = process.env.SEED_SUPER_PASSWORD ? "SEED_* env (custom)" : "defaults (super123/owner123/staff123)";
   console.log(`[SEED] Users: super@gbretail.local / owner1@shop.local / owner2@shop.local / owner3@shop.local / staff1@shop.local / staff2@shop.local / staff3@shop.local (pw: ${pwSource})`);
+  console.log(`[SEED] Online team: online@gbretail.local / online-staff@gbretail.local (pw: ${process.env.SEED_ONLINE_PASSWORD ? "SEED_ONLINE_PASSWORD" : "online123"})`);
   console.log(`[SEED] Shops: ${shop1.name} (${shop1.code}), ${shop2.name} (${shop2.code}), ${shop3.name} (${shop3.code})`);
 }
 

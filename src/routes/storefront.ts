@@ -15,7 +15,8 @@ import { round2, dec } from "../lib/money.js";
 import { toAppError, AppError } from "../lib/errors.js";
 import { getIdempotencyKey, isValidIdempotencyKey, fingerprint } from "../lib/idempotency.js";
 import { resolveCheckoutLines } from "../lib/storefront-checkout.js";
-import { recordStockTransition } from "../lib/stockAlerts.js";
+import { resolveOpenAlerts } from "../lib/stockAlerts.js";
+import { allocateShopBatches, decrementShopStock, restoreOrderItemStock } from "../lib/stock.js";
 
 const store = new Hono();
 
@@ -108,6 +109,17 @@ async function ensureOnlineShop(shopId: string) {
   if (!shop || shop.deletedAt || !shop.isActive) throw new AppError(404, "Shop not found", "NOT_FOUND");
   if (!shop.isOnlineEnabled) throw new AppError(403, "Online ordering is disabled for this shop", "ONLINE_DISABLED");
   return shop;
+}
+
+// Brand-level online config: one online presence for gbretail, fulfilled from
+// one default shop over that shop's physical stock. Never per-shop settings.
+async function getOnlineConfig() {
+  const setting: any = await prisma.onlineSetting.findUnique({ where: { id: "main" } });
+  if (!setting || !setting.isEnabled) throw new AppError(403, "Online ordering is disabled", "ONLINE_DISABLED");
+  if (!setting.defaultShopId) throw new AppError(409, "Online fulfilment shop is not configured", "NO_FULFILMENT_SHOP");
+  const shop: any = await prisma.shop.findUnique({ where: { id: setting.defaultShopId } });
+  if (!shop || shop.deletedAt || !shop.isActive) throw new AppError(409, "Online fulfilment shop is unavailable", "NO_FULFILMENT_SHOP");
+  return { setting, shop };
 }
 
 // GET /api/store/cities — distinct cities with online-enabled shops
@@ -222,6 +234,155 @@ store.get("/shops/:id/products", async (c) => {
   }
 });
 
+// --- Brand storefront (one catalog, one online price, one fulfilment shop) ---
+
+function publicListing(l: any, stockQuantity: number) {
+  const mp = l.masterProduct ?? {};
+  const loose = !!mp.is_loose;
+  const price = l.price != null ? dec(l.price) : null;
+  const rate = l.ratePerKg != null ? dec(l.ratePerKg) : null;
+  return {
+    id: l.id,
+    masterProductId: l.masterProductId,
+    name: mp.name ?? l.id,
+    category: mp.category ?? null,
+    brand: mp.brand ?? null,
+    unit: mp.unit ?? "pcs",
+    is_loose: loose,
+    price,
+    rate_per_kg: loose ? rate : null,
+    effectivePrice: loose ? rate : price,
+    imageUrl: l.imageUrl ?? mp.imageUrl ?? null,
+    description: l.description ?? null,
+    barcode: mp.barcode ?? null,
+    stockQuantity: Math.floor(stockQuantity),
+    preset_weights: (mp.preset_weights ?? []).map((v: unknown) => dec(v)),
+    preset_prices: (mp.preset_prices ?? []).map((v: unknown) => dec(v)),
+  };
+}
+
+async function stockByMaster(shopId: string, masterIds: string[]) {
+  if (!masterIds.length) return new Map<string, number>();
+  const rows = await prisma.shopProduct.findMany({
+    where: { shopId, masterProductId: { in: masterIds }, deletedAt: null },
+    select: { masterProductId: true, stockQuantity: true },
+  });
+  return new Map(rows.map((r) => [r.masterProductId, dec(r.stockQuantity)]));
+}
+
+// GET /api/store/config — brand online settings + categories.
+store.get("/config", async (c) => {
+  try {
+    const { setting, shop } = await getOnlineConfig();
+    const listed = await prisma.onlineListing.findMany({
+      where: { isEnabled: true, masterProduct: { deletedAt: null, isActive: true } },
+      select: { masterProduct: { select: { category: true } } },
+    });
+    const categories = [...new Set(listed.map((l) => l.masterProduct.category).filter((x): x is string => !!x))]
+      .sort((a, b) => a.localeCompare(b));
+    return c.json({
+      store: {
+        brand: "gbretail",
+        name: shop.name,
+        address: shop.address,
+        city: shop.city,
+        phone: shop.phone,
+        email: shop.email ?? null,
+        pickupEnabled: setting.pickupEnabled,
+        deliveryEnabled: setting.deliveryEnabled,
+        codEnabled: setting.codEnabled,
+        upiEnabled: setting.upiEnabled,
+        deliveryFee: dec(setting.deliveryFee),
+        freeDeliveryAbove: setting.freeDeliveryAbove != null ? dec(setting.freeDeliveryAbove) : null,
+        minOrderAmount: dec(setting.minOrderAmount),
+        onlineNote: setting.onlineNote,
+        avgPrepMinutes: setting.avgPrepMinutes ?? null,
+      },
+      categories,
+    });
+  } catch (e) {
+    if (e instanceof AppError) return c.json({ error: e.message, code: e.code }, e.status as 403 | 409);
+    const appErr = toAppError(e);
+    return c.json({ error: appErr.message, code: appErr.code }, 500);
+  }
+});
+
+// GET /api/store/products?search&category&limit&page
+store.get("/products", async (c) => {
+  try {
+    const { shop } = await getOnlineConfig();
+    const search = (c.req.query("search") ?? "").trim();
+    const category = c.req.query("category") ?? "All";
+    const limit = Math.min(Math.max(parseInt(c.req.query("limit") ?? "60", 10) || 60, 1), 100);
+    const page = Math.max(parseInt(c.req.query("page") ?? "1", 10) || 1, 1);
+
+    const masterWhere: any = {
+      deletedAt: null,
+      isActive: true,
+      // Stock is shared with the fulfilment shop; don't show what can't ship.
+      shopProducts: { some: { shopId: shop.id, deletedAt: null, stockQuantity: { gt: 0 } } },
+    };
+    if (search) {
+      masterWhere.OR = [
+        { name: { contains: search, mode: "insensitive" } },
+        { barcode: { contains: search, mode: "insensitive" } },
+      ];
+    }
+    if (category && category !== "All") {
+      if (category === "Loose Items") masterWhere.is_loose = true;
+      else masterWhere.category = category;
+    }
+    const where = { isEnabled: true, masterProduct: masterWhere };
+
+    const [rows, total] = await Promise.all([
+      prisma.onlineListing.findMany({
+        where,
+        include: { masterProduct: true },
+        orderBy: { masterProduct: { name: "asc" } },
+        take: limit,
+        skip: (page - 1) * limit,
+      }),
+      prisma.onlineListing.count({ where }),
+    ]);
+    const stock = await stockByMaster(shop.id, rows.map((r) => r.masterProductId));
+    return c.json({
+      products: rows.map((r) => publicListing(r, stock.get(r.masterProductId) ?? 0)),
+      total,
+      page,
+      limit,
+    });
+  } catch (e) {
+    if (e instanceof AppError) return c.json({ error: e.message, code: e.code }, e.status as 403 | 409);
+    const appErr = toAppError(e);
+    return c.json({ error: appErr.message, code: appErr.code }, 500);
+  }
+});
+
+// GET /api/store/products/:id — listing id or master product id.
+store.get("/products/:id", async (c) => {
+  try {
+    const { shop } = await getOnlineConfig();
+    const id = c.req.param("id");
+    const row = await prisma.onlineListing.findFirst({
+      where: {
+        isEnabled: true,
+        OR: [{ id }, { masterProductId: id }],
+        masterProduct: { deletedAt: null, isActive: true },
+      },
+      include: { masterProduct: true },
+    });
+    if (!row) return c.json({ error: "Product not found", code: "NOT_FOUND" }, 404);
+    const stock = await stockByMaster(shop.id, [row.masterProductId]);
+    const qty = stock.get(row.masterProductId) ?? 0;
+    if (qty <= 0) return c.json({ error: "Product is out of stock", code: "OUT_OF_STOCK" }, 404);
+    return c.json({ product: publicListing(row, qty) });
+  } catch (e) {
+    if (e instanceof AppError) return c.json({ error: e.message, code: e.code }, e.status as 403 | 409);
+    const appErr = toAppError(e);
+    return c.json({ error: appErr.message, code: appErr.code }, 500);
+  }
+});
+
 // POST /api/store/register {name,phone,email,password,address?} — global account, no shop.
 store.post("/register", async (c) => {
   try {
@@ -301,10 +462,10 @@ function istDateParts(d = new Date()): { yyyy: string; mm: string; dd: string } 
   return { yyyy: map.year, mm: map.month, dd: map.day };
 }
 
-// POST /api/store/orders {shopId, items:[{shopProductId,qty}], fulfilment, deliveryAddress, deliveryPhone, notes}
-// Global account orders from any shop: shopId comes from the cart. The order
-// attaches to the shop's POS customer row (found-or-created by phone) so shop
-// history, khata and stats keep working; onlineUserId links it to the account.
+// POST /api/store/orders
+// Brand online order: price from OnlineListing, stock from the default shop.
+// { items:[{listingId|masterProductId|shopProductId, qty}], fulfilment,
+//   deliveryAddress?, deliveryPhone?, notes?, paymentMethod?: "cod"|"upi" }
 store.post("/orders", requireCustomerAuth as any, async (c) => {
   let idemKey: string | null = null;
   let orderFingerprint: string | null = null;
@@ -312,47 +473,50 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
   try {
     const cust: any = (c as any).get("customer");
     const body: any = await c.req.json();
-    const shopId = String(body.shopId ?? "").trim();
-    if (!shopId) return c.json({ error: "shopId required", code: "SHOP_REQUIRED" }, 400);
+    const { setting, shop } = await getOnlineConfig();
+    const shopId = shop.id;
     orderShopId = shopId;
-    const shop: any = await ensureOnlineShop(shopId);
-    if (!shop.codEnabled) return c.json({ error: "COD is disabled for this shop", code: "COD_DISABLED" }, 403);
+    if (body.shopId && String(body.shopId) !== shopId) {
+      return c.json({ error: "Online orders are fulfilled by the brand's store", code: "SHOP_MISMATCH" }, 409);
+    }
 
     const items = body.items;
-    if (!Array.isArray(items) || items.length === 0 || items.length > 50) return c.json({ error: "items[1..50] required", code: "VALIDATION" }, 400);
-    // One inventory path: every billable line must identify a ShopProduct.
-    // A legacy productId-only line is rejected, never silently billed.
-    for (const it of items as Record<string, unknown>[]) {
-      if (!it.shopProductId) {
-        return c.json({ error: `Line requires shopProductId`, code: "VALIDATION" }, 400);
-      }
+    if (!Array.isArray(items) || items.length === 0 || items.length > 50) {
+      return c.json({ error: "items[1..50] required", code: "VALIDATION" }, 400);
     }
     const fulfilment = String(body.fulfilment ?? "pickup").toLowerCase();
     if (!["pickup", "delivery"].includes(fulfilment)) return c.json({ error: "fulfilment must be pickup|delivery", code: "VALIDATION" }, 400);
-    if (fulfilment === "pickup" && !shop.pickupEnabled) return c.json({ error: "Pickup is disabled for this shop", code: "PICKUP_DISABLED" }, 403);
-    if (fulfilment === "delivery" && !shop.deliveryEnabled) return c.json({ error: "Delivery is disabled for this shop", code: "DELIVERY_DISABLED" }, 403);
+    if (fulfilment === "pickup" && !setting.pickupEnabled) return c.json({ error: "Pickup is disabled", code: "PICKUP_DISABLED" }, 403);
+    if (fulfilment === "delivery" && !setting.deliveryEnabled) return c.json({ error: "Delivery is disabled", code: "DELIVERY_DISABLED" }, 403);
     const deliveryAddress = body.deliveryAddress ? String(body.deliveryAddress).trim().slice(0, 500) : null;
     const deliveryPhone = normalizePhone(body.deliveryPhone ?? cust.phone);
     if (fulfilment === "delivery" && !deliveryAddress) return c.json({ error: "deliveryAddress required for delivery", code: "VALIDATION" }, 400);
 
+    // Online is UPI or cash on delivery. Khata never exists online.
+    const paymentMethod = String(body.paymentMethod ?? "cod").toLowerCase();
+    if (!["cod", "upi"].includes(paymentMethod)) return c.json({ error: "paymentMethod must be cod|upi", code: "VALIDATION" }, 400);
+    if (paymentMethod === "cod" && !setting.codEnabled) return c.json({ error: "Cash on delivery is disabled", code: "COD_DISABLED" }, 403);
+    if (paymentMethod === "upi" && !setting.upiEnabled) return c.json({ error: "UPI is disabled", code: "UPI_DISABLED" }, 403);
+
     idemKey = getIdempotencyKey(c, body);
     if (idemKey && !isValidIdempotencyKey(idemKey)) return c.json({ error: "Invalid Idempotency-Key", code: "INVALID_IDEMPOTENCY_KEY" }, 400);
 
-    // Resolve prices/availability server-side from the ShopProduct catalog —
-    // the same rows the storefront listing serves.
-    const { lines: shopLines, gross } = await resolveCheckoutLines(items, shopId);
-    // Delivery fee / minimums from shop online config
+    // Price comes only from the brand online catalog; stock rows come from the
+    // fulfilment shop. Offline shop prices are never consulted here.
+    const { lines, gross } = await resolveCheckoutLines(items, shopId);
     let deliveryFee = 0;
     if (fulfilment === "delivery") {
-      const fee = dec(shop.deliveryFee);
-      const freeAbove = shop.freeDeliveryAbove != null ? dec(shop.freeDeliveryAbove) : null;
+      const fee = dec(setting.deliveryFee);
+      const freeAbove = setting.freeDeliveryAbove != null ? dec(setting.freeDeliveryAbove) : null;
       deliveryFee = freeAbove != null && gross >= freeAbove ? 0 : fee;
     }
     const total = round2(gross + deliveryFee);
-    const minOrder = dec(shop.minOrderAmount);
+    const minOrder = dec(setting.minOrderAmount);
     if (minOrder > 0 && total < minOrder) return c.json({ error: `Minimum order is ₹${minOrder.toFixed(2)}`, code: "MIN_ORDER" }, 422);
 
-    orderFingerprint = idemKey ? fingerprint({ total, fulfilment, shopId, items: shopLines.map((l) => ({ shopProductId: l.ref, qty: l.qty, lineTotal: l.lineTotal })), customer: cust.id }) : null;
+    orderFingerprint = idemKey
+      ? fingerprint({ total, fulfilment, shopId, items: lines.map((l) => ({ listingId: l.listing.id, qty: l.qty, lineTotal: l.lineTotal })), customer: cust.id })
+      : null;
     if (idemKey) {
       const dup: any = await prisma.order.findFirst({ where: { shopId, idempotencyKey: idemKey }, include: { items: true } });
       if (dup) {
@@ -364,8 +528,8 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
     }
 
     const notes = body.notes ? String(body.notes).trim().slice(0, 500) : null;
-    // Link (or create) the shop's POS customer row by phone — the order's
-    // per-shop home. Profile gaps fill in; POS data is never overwritten.
+    // Keep the per-shop POS customer row in sync: shop history, khata and
+    // stats keep working, while onlineUserId links the brand account.
     let posCust: any = await prisma.customer.findFirst({ where: { shopId, phone: cust.phone, deletedAt: null } });
     if (!posCust) {
       posCust = await prisma.customer.create({
@@ -380,43 +544,39 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
         },
       });
     }
+
     const order: any = await prisma.$transaction(async (tx: any) => {
-      const seq = await tx.shopOrderSeq.upsert({ where: { shopId }, update: { lastNo: { increment: 1 } }, create: { shopId, lastNo: 1 } });
+      const seq = await tx.onlineOrderSeq.upsert({ where: { id: "main" }, update: { lastNo: { increment: 1 } }, create: { id: "main", lastNo: 1 } });
       const { yyyy, mm, dd } = istDateParts();
-      const shopShort = shopId.slice(-4).toUpperCase().padStart(4, "0");
-      const orderNumber = `ORD-${yyyy}${mm}${dd}-${shopShort}-${String(seq.lastNo).padStart(4, "0")}`;
+      const orderNumber = `WEB-${yyyy}${mm}${dd}-${String(seq.lastNo).padStart(4, "0")}`;
+      const stockLines = lines.map((l) => ({ shopProductId: l.sp.id, qty: l.qty, name: l.listing.masterProduct.name }));
+      const allocations = await allocateShopBatches(tx, stockLines);
       const created = await tx.order.create({
         data: {
           orderNumber, shopId, userId: null, total, discount: 0,
-          paymentMethod: "cash", customerId: posCust.id, onlineUserId: cust.id, status: "pending",
+          paymentMethod: paymentMethod === "upi" ? "upi" : "cash",
+          customerId: posCust.id, onlineUserId: cust.id, status: "pending",
           channel: "online", fulfilment, deliveryAddress, deliveryPhone, notes,
           ...(idemKey ? { idempotencyKey: idemKey, idempotencyFingerprint: orderFingerprint } : {}),
           items: {
-            create: shopLines.map((l) => ({
-              shopProductId: l.sp.id, name: l.mp.name, price: l.unitPrice,
-              unit: l.mp.unit ?? "pcs",
-              quantity: l.mp.is_loose ? null : l.qty, weight: l.mp.is_loose ? l.qty : null,
-              lineTotal: l.lineTotal, isCustom: false, costPrice: dec(l.sp.costPrice), category: l.mp.category ?? null,
+            create: lines.map((l, i) => ({
+              shopProductId: l.sp.id,
+              shopProductBatchId: allocations[i].batchId,
+              batchAllocations: allocations[i].allocations.length ? allocations[i].allocations : undefined,
+              name: l.listing.masterProduct.name,
+              price: l.unitPrice,
+              unit: l.listing.masterProduct.unit ?? "pcs",
+              quantity: l.listing.masterProduct.is_loose ? null : l.qty,
+              weight: l.listing.masterProduct.is_loose ? l.qty : null,
+              lineTotal: l.lineTotal, isCustom: false,
+              costPrice: dec(l.sp.costPrice),
+              category: l.listing.masterProduct.category ?? null,
             })),
           },
         },
         include: { items: true },
       });
-      for (const l of shopLines) {
-        const current = await tx.shopProduct.findUniqueOrThrow({
-          where: { id: l.sp.id },
-          select: { stockQuantity: true, lowStockThreshold: true },
-        });
-        const res = await tx.shopProduct.updateMany({ where: { id: l.sp.id, stockQuantity: { gte: l.qty } }, data: { stockQuantity: { decrement: l.qty } } });
-        if (res.count === 0) throw new AppError(409, `Out of stock: ${l.mp.name}`, "OUT_OF_STOCK");
-        await recordStockTransition(tx, {
-          shopId,
-          shopProductId: l.sp.id,
-          before: current.stockQuantity,
-          after: dec(current.stockQuantity) - l.qty,
-          threshold: current.lowStockThreshold,
-        });
-      }
+      await decrementShopStock(tx, shopId, lines.map((l, i) => ({ shopProductId: l.sp.id, qty: l.qty, allocations: allocations[i].allocations })));
       const now = new Date();
       await tx.customer.update({ where: { id: posCust.id }, data: { totalSpent: { increment: total }, totalOrders: { increment: 1 }, lastOrderAt: now } });
       return created;
@@ -473,25 +633,10 @@ store.post("/orders/:id/cancel", requireCustomerAuth as any, async (c) => {
     await prisma.$transaction(async (tx: any) => {
       await tx.order.update({ where: { id }, data: { status: "cancelled" } });
       for (const it of existing.items) {
-        if (it.isCustom) continue;
-        const qty = Number(it.quantity ?? it.weight ?? 0);
-        if (qty <= 0) continue;
-        // One inventory path: only the ShopProduct row owns stock.
-        if (it.shopProductId) {
-          const spid = String(it.shopProductId);
-          const current = await tx.shopProduct.findUniqueOrThrow({
-            where: { id: spid },
-            select: { stockQuantity: true, lowStockThreshold: true },
-          });
-          await tx.shopProduct.updateMany({ where: { id: spid }, data: { stockQuantity: { increment: qty } } });
-          await recordStockTransition(tx, {
-            shopId: String(existing.shopId),
-            shopProductId: spid,
-            before: current.stockQuantity,
-            after: dec(current.stockQuantity) + qty,
-            threshold: current.lowStockThreshold,
-          });
-        }
+        // Restores the exact FEFO split recorded at checkout (legacy rows fall
+        // back to their single batch id), then resolves any low-stock alert.
+        const spid = await restoreOrderItemStock(tx, it);
+        if (spid) await resolveOpenAlerts(tx, String(existing.shopId), spid);
       }
       if (existing.customerId) {
         await tx.customer.updateMany({ where: { id: existing.customerId }, data: { totalSpent: { decrement: total }, totalOrders: { decrement: 1 } } });

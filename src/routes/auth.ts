@@ -3,7 +3,7 @@ import { setCookie, getCookie, deleteCookie } from "hono/cookie";
 import { prisma } from "../lib/prisma.js";
 import { verifyPassword, signAccessToken, signRefreshToken, verifyRefreshToken, verifyAccessToken, sanitizeUser, newJti, hashRefreshToken } from "../lib/auth.js";
 import { resolveStaffCounter } from "../lib/staffCounter.js";
-import { requireAuth } from "../middleware/auth.js";
+import { isOnlineRole, requireAuth } from "../middleware/auth.js";
 import { config } from "../config.js";
 
 const auth = new Hono();
@@ -67,7 +67,10 @@ auth.post("/login", async (c) => {
     // - OWNER/SUPER: explicit choice as before.
     let resolvedCounterId: string | null = null;
     let resolvedCounterName: string | null = null;
-    if ((user as any).role === "STAFF") {
+    if (isOnlineRole((user as any).role)) {
+      // Brand-level online accounts have no shop and no counter.
+      resolvedCounterId = null;
+    } else if ((user as any).role === "STAFF") {
       const shopId = (user as any).shopId;
       if (!shopId) return c.json({ error: "Shop not assigned — contact admin", code: "NO_SHOP" }, 403);
       const sc = await resolveStaffCounter(user.id, shopId);
@@ -275,7 +278,7 @@ auth.get("/me", requireAuth as any, async (c) => {
       const shops = await prisma.shop.findMany({ where: { deletedAt: null, isActive: true }, select: { id: true, code: true, name: true } });
       return c.json({ user: sanitizeUser(user as any), shop: (user as any).shop ?? null, shops, counters: [] });
     }
-    return c.json({ user: sanitizeUser(user as any), shop: (user as any).shop ?? null, counters });
+    return c.json({ user: sanitizeUser(user as any), shop: (user as any).shop ?? null, counters, online: isOnlineRole((user as any).role) });
   } catch (e) {
     const { toAppError: toAppErrMe } = await import("../lib/errors.js");
     const appErr = toAppErrMe(e);

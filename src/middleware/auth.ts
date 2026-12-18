@@ -11,6 +11,11 @@ export type AuthEnv = {
   };
 };
 
+/** Brand-level online accounts: no shop, no counter. */
+export function isOnlineRole(role: string | null | undefined): boolean {
+  return role === "ONLINE_OWNER" || role === "ONLINE_STAFF";
+}
+
 function getTokenFromHeader(c: Context): string | null {
   const auth = c.req.header("authorization") || c.req.header("Authorization");
   if (!auth) return null;
@@ -132,6 +137,45 @@ export async function requireInventoryWrite(c: Context, next: Next) {
   return forbidden(c, "Forbidden — inventory access not granted by owner");
 }
 
+// Offline shop routes are for shop members and the platform admin. Online
+// accounts are brand-level (no shop/counter) and use /api/online instead.
+export async function requireOfflineRole(c: Context, next: Next) {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user) return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
+  if (isOnlineRole(user.role)) return forbidden(c, "Forbidden — online accounts use the online API");
+  await next();
+}
+
+// Online admin surface: the online team, plus SUPER_ADMIN for read access.
+export async function requireOnlineRole(c: Context, next: Next) {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user) return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
+  if (user.role !== "SUPER_ADMIN" && !isOnlineRole(user.role)) {
+    return forbidden(c, "Forbidden — requires an online role");
+  }
+  await next();
+}
+
+// Brand online configuration/catalog/team writes: the online owner or the
+// platform admin. Online staff stay read-only.
+export async function requireOnlineOwner(c: Context, next: Next) {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user) return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
+  if (user.role !== "ONLINE_OWNER" && user.role !== "SUPER_ADMIN") {
+    return forbidden(c, "Forbidden — requires role: ONLINE_OWNER");
+  }
+  await next();
+}
+
+// The online order queue is the online team's workspace. The platform admin
+// configures the storefront but does not handle customer orders.
+export async function requireOnlineTeam(c: Context, next: Next) {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user) return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
+  if (!isOnlineRole(user.role)) return forbidden(c, "Forbidden — requires an online role");
+  await next();
+}
+
 // Shop configuration/management writes are owner-only; SUPER_ADMIN is denied
 // for shop-scoped writes (it manages the platform, not a shop).
 export async function requireShopManage(c: Context, next: Next) {
@@ -150,12 +194,13 @@ export async function requireMasterCatalogWrite(c: Context, next: Next) {
   await next();
 }
 
-// Read access to the master catalog: platform admins, owners, and staff whose
-// owner granted inventory management.
+// Read access to the master catalog: platform admins, owners, staff whose
+// owner granted inventory management, and the brand online team (read-only;
+// they pick products for online listings).
 export async function canBrowseMasterCatalog(c: Context): Promise<boolean> {
   const user = c.get("user") as JwtPayload | undefined;
   if (!user) return false;
-  if (user.role === "SUPER_ADMIN" || user.role === "SHOP_OWNER") return true;
+  if (user.role === "SUPER_ADMIN" || user.role === "SHOP_OWNER" || isOnlineRole(user.role)) return true;
   return staffCanManageInventory(c);
 }
 

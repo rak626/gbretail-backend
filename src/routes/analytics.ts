@@ -11,7 +11,7 @@ import {
   getLedgerAgingBucket,
   LEDGER_AGING_BUCKETS,
 } from "../lib/analytics.js";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAuth, requireOfflineRole } from "../middleware/auth.js";
 import { startOfDay } from "../lib/utils.js";
 import { getShopScope, superShopOverride } from "../lib/shopScope.js";
 import { toAppError } from "../lib/errors.js";
@@ -19,6 +19,7 @@ import { toAppError } from "../lib/errors.js";
 const analytics = new Hono();
 
 analytics.use("*", requireAuth as any);
+analytics.use("*", requireOfflineRole as any);
 
 // Simple in-memory cache (30s)
 const cache = new Map<string, { ts: number; data: any }>();

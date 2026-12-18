@@ -18,6 +18,7 @@ import counters from "./routes/counters.js";
 import users from "./routes/users.js";
 import storefront from "./routes/storefront.js";
 import masterProducts from "./routes/master-products.js";
+import online from "./routes/online.js";
 import shopProducts from "./routes/shop-products.js";
 import stockAlerts from "./routes/stock-alerts.js";
 
@@ -144,6 +145,7 @@ export function createApp() {
   app.route("/api/ledger", ledger);
   app.route("/api/analytics", analytics);
   app.route("/api/master-products", masterProducts);
+  app.route("/api/online", online);
   app.route("/api/shop-products", shopProducts);
   app.route("/api/stock-alerts", stockAlerts);
 

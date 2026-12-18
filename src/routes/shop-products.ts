@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { Prisma, type ShopProduct, type ShopProductBatch } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
 import { getShopScope } from "../lib/shopScope.js";
-import { canBrowseMasterCatalog, requireAuth, requireInventoryWrite, requireShopManage } from "../middleware/auth.js";
+import { canBrowseMasterCatalog, requireAuth, requireInventoryWrite, requireOfflineRole, requireShopManage } from "../middleware/auth.js";
 import type { JwtPayload } from "../lib/auth.js";
 import { dec, MAX_MONEY, parseMoney } from "../lib/money.js";
 import { AppError, toAppError } from "../lib/errors.js";
@@ -12,6 +12,7 @@ import { validateBatchInput } from "../lib/validators.js";
 const shopProducts = new Hono();
 
 shopProducts.use("*", requireAuth as any);
+shopProducts.use("*", requireOfflineRole as any);
 
 type ShopProductWithMaster = Prisma.ShopProductGetPayload<{ include: { masterProduct: true } }>;
 

@@ -4,13 +4,14 @@ import { prisma } from "../lib/prisma.js";
 import { addDays, endOfDay, startOfDay, computeDueDate } from "../lib/utils.js";
 import { normalizePhone, parseCreditDays, normalizeCreditTerm } from "../lib/normalize.js";
 import { toAppError } from "../lib/errors.js";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAuth, requireOfflineRole } from "../middleware/auth.js";
 import { parseMoney, MAX_MONEY } from "../lib/money.js";
 import { getIdempotencyKey, isValidIdempotencyKey, fingerprint } from "../lib/idempotency.js";
 
 const ledger = new Hono();
 
 ledger.use("*", requireAuth as any);
+ledger.use("*", requireOfflineRole as any);
 
 // GET /api/ledger/due-today?q&includeOverdue  (must be before /:id)
 ledger.get("/due-today", async (c) => {

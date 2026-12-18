@@ -1,13 +1,14 @@
 import { Hono } from "hono";
 import { prisma } from "../lib/prisma.js";
 import { getShopScope } from "../lib/shopScope.js";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAuth, requireOfflineRole } from "../middleware/auth.js";
 import { dec, round2 } from "../lib/money.js";
 import { startOfDay, endOfDay } from "../lib/utils.js";
 
 const stats = new Hono();
 
 stats.use("*", requireAuth as any);
+stats.use("*", requireOfflineRole as any);
 
 stats.get("/", async (c) => {
   const user = (c as any).get("user" as any) as any;

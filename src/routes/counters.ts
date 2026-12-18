@@ -1,10 +1,11 @@
 import { Hono } from "hono";
 import { prisma } from "../lib/prisma.js";
-import { requireAuth, requireRole } from "../middleware/auth.js";
+import { requireAuth, requireOfflineRole, requireRole } from "../middleware/auth.js";
 
 const counters = new Hono();
 
 counters.use("*", requireAuth as any);
+counters.use("*", requireOfflineRole as any);
 
 // GET /api/counters?shopId=  — list counters for shop (shopId from token unless SUPER_ADMIN)
 counters.get("/", async (c) => {

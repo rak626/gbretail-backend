@@ -31,7 +31,7 @@ export async function closeTestPrisma(): Promise<void> {
 export async function truncateAll(): Promise<void> {
   const p = testPrisma();
   await p.$executeRawUnsafe(
-    `TRUNCATE "Session","StockAlertAcknowledgement","StockAlert","LedgerEntry","OrderItem","Order","Customer","OnlineUser","ShopProduct","ShopProductBatch","MasterProduct","ShopOrderSeq","Counter","User","Shop" RESTART IDENTITY CASCADE`
+    `TRUNCATE "Session","StockAlertAcknowledgement","StockAlert","LedgerEntry","OrderItem","Order","Customer","OnlineUser","OnlineListing","OnlineSetting","OnlineOrderSeq","ShopProduct","ShopProductBatch","MasterProduct","ShopOrderSeq","Counter","User","Shop" RESTART IDENTITY CASCADE`
   );
 }
 
@@ -48,6 +48,21 @@ export async function seedShop(): Promise<Seed> {
   const p = testPrisma();
   const shop = await p.shop.create({ data: { id: "shop_test", code: "GB-TEST-1", name: "Test Shop" } });
   await p.shopOrderSeq.upsert({ where: { shopId: shop.id }, update: { lastNo: 0 }, create: { shopId: shop.id, lastNo: 0 } });
+  // Brand online config + sequence: online is its own business, not a shop channel.
+  await p.onlineSetting.create({
+    data: {
+      id: "main",
+      isEnabled: true,
+      defaultShopId: shop.id,
+      pickupEnabled: true,
+      deliveryEnabled: true,
+      codEnabled: true,
+      upiEnabled: true,
+      deliveryFee: 0,
+      minOrderAmount: 0,
+    },
+  });
+  await p.onlineOrderSeq.upsert({ where: { id: "main" }, update: { lastNo: 0 }, create: { id: "main", lastNo: 0 } });
   const counter = await p.counter.create({ data: { id: "ctr_test", shopId: shop.id, name: "Counter 1" } });
   // bcryptjs low rounds for speed
   const { hashPassword } = await import("../../src/lib/auth.js");
@@ -84,6 +99,17 @@ export async function seedShop(): Promise<Seed> {
         stockQuantity: 100,
         lowStockThreshold: 5,
         isOnline: false,
+      },
+    });
+    // Brand online catalog: one listing per master product, priced
+    // independently of the shop row above.
+    await p.onlineListing.create({
+      data: {
+        id: `ol${index + 1}`,
+        masterProductId: masterProductIds[index]!,
+        isEnabled: true,
+        price: [100, 50, 25][index]!,
+        ratePerKg: null,
       },
     });
   }
