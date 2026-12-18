@@ -17,8 +17,7 @@ beforeEach(async () => {
 
 describe("shop scoping", () => {
   it("staff ?shopId=evil is ignored (still own shop)", async () => {
-    const staffUser = await testPrisma().user.findFirstOrThrow({ where: { email: "staff@test.local" } });
-    await testPrisma().user.update({ where: { id: staffUser.id }, data: { canManageInventory: true } });
+    // No inventory grant: billing reads must still be shop-scoped.
     const token = await login(app, "staff@test.local", "staffpass1");
     const res = await app.request("/api/shop-products?shopId=other-shop&limit=5", { headers: authHeaders(token) });
     expect(res.status).toBe(200);

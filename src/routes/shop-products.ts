@@ -70,9 +70,10 @@ shopProducts.get("/", async (c) => {
   const page = isNaN(rawPage) ? 1 : Math.max(rawPage, 1);
 
   try {
-    if (!(await canBrowseMasterCatalog(c))) {
-      return c.json({ error: "Forbidden — inventory access not granted", code: "FORBIDDEN" }, 403);
-    }
+    // This list is the billing catalog read as well as the inventory list, so
+    // every authenticated shop user may read it. Inventory permission only
+    // gates writes (requireInventoryWrite / requireShopManage) and the
+    // inventory-only aggregate routes.
     if (!shopId && user?.role !== "SUPER_ADMIN") return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
 
     const where: Record<string, unknown> = { deletedAt: null };

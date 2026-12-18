@@ -54,10 +54,23 @@ async function tokenFor(email: "owner@test.local" | "staff@test.local" | "super@
 }
 
 describe("shop-product permissions, low stock and stock delta", () => {
-  it("denies an unpermitted staff member on GET, PATCH, POST, delta and DELETE", async () => {
+  it("lets an unpermitted staff member read the billing catalog (own shop, no cost price)", async () => {
+    const h = authHeaders(await tokenFor("staff@test.local"));
+
+    // A query-string shopId must never widen the shop scope.
+    const list = await app.request("/api/shop-products?shopId=shop_other", { headers: h });
+    expect(list.status).toBe(200);
+    const body = (await list.json()) as ListBody;
+    expect(body.shopProducts.map((p) => p.id).sort()).toEqual(["sp1", "sp2", "sp3"]);
+    for (const p of body.shopProducts) {
+      expect(p.shopId).toBe("shop_test");
+      expect(p).not.toHaveProperty("costPrice");
+    }
+  });
+
+  it("denies an unpermitted staff member on inventory writes", async () => {
     const h = authHeaders(await tokenFor("staff@test.local"));
     const requests: Array<{ path: string; method: string; body?: string }> = [
-      { path: "/api/shop-products", method: "GET" },
       { path: "/api/shop-products/sp1", method: "PATCH", body: JSON.stringify({ isEnabled: false }) },
       { path: "/api/shop-products", method: "POST", body: JSON.stringify({ masterProductId: "mp1" }) },
       { path: "/api/shop-products/sp1/stock", method: "POST", body: JSON.stringify({ delta: 1 }) },
