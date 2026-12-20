@@ -88,11 +88,8 @@ describe("storefront (global online identity on core backend)", () => {
     expect(((await dupEmail.json()) as any).code).toBe("EMAIL_TAKEN");
   });
 
-  it("order uses the brand online price and links the shop POS row by phone", async () => {
+  it("order uses the brand online price and never creates a POS customer", async () => {
     const p = testPrisma();
-    // POS-side customer already exists in this shop (walk-in history)
-    await p.customer.create({ data: { shopId: "shop_test", name: "POS Regular", phone: "9876543210", balance: 0 } });
-
     const reg = await registerGlobal();
     expect(reg.status).toBe(201);
     const token = (((await reg.json()) as any).accessToken as string);
@@ -105,26 +102,20 @@ describe("storefront (global online identity on core backend)", () => {
     });
     expect(orderRes.status).toBe(201);
     const order = ((await orderRes.json()) as any).order;
-    expect(order.channel).toBe("online");
     expect(order.status).toBe("pending");
     expect(order.shopId).toBe("shop_test");
     // OnlineListing price (100) wins over the legacy ShopProduct.onlinePrice (120).
     expect(Number(order.total)).toBe(200);
     expect(order.onlineUserId).toBeTruthy();
+    expect(order.customerId).toBeUndefined();
 
-    // Attached to the pre-existing POS row — no duplicate customer created
-    const rows = await p.customer.findMany({ where: { shopId: "shop_test", phone: "9876543210" } });
-    expect(rows.length).toBe(1);
-    expect(order.customerId).toBe(rows[0]!.id);
+    // Online customers are a separate domain: no shop Customer row appears.
+    expect(await p.customer.count({ where: { shopId: "shop_test", phone: "9876543210" } })).toBe(0);
+    expect(await p.onlineOrder.count({ where: { onlineUserId: order.onlineUserId } })).toBe(1);
 
     // Shared inventory: 100 → 98
     const prod = await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } });
     expect(Number(prod.stockQuantity)).toBe(98);
-
-    // POS sees the online order
-    const staff = await login(app, "staff@test.local", "staffpass1");
-    const ordersRes = await app.request("/api/orders?channel=online", { headers: authHeaders(staff) });
-    expect(((await ordersRes.json()) as any).orders.length).toBe(1);
   });
 
   it("checkout prices from the online listing, allocates FEFO batches, and cancel restores them", async () => {
@@ -240,10 +231,8 @@ describe("storefront (global online identity on core backend)", () => {
     expect(orders.length).toBe(2);
     expect(orders.map((o: any) => o.shop?.name).sort()).toEqual(["Second Shop", "Test Shop"]);
 
-    // Per-shop POS rows linked by the same phone at each fulfilment shop.
-    for (const shopId of ["shop_test", "shop_two"]) {
-      expect(await p.customer.count({ where: { shopId, phone: "9876543220" } })).toBe(1);
-    }
+    // Online customers stay in their own domain: no POS Customer rows.
+    expect(await p.customer.count({ where: { phone: "9876543220" } })).toBe(0);
     // Stock moved in the shop that fulfilled each order.
     expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(99);
     expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp_two" } })).stockQuantity)).toBe(39);
@@ -331,20 +320,21 @@ describe("storefront (global online identity on core backend)", () => {
     const prod = await testPrisma().shopProduct.findUnique({ where: { id: "sp1" } });
     expect(Number((prod as any).stockQuantity)).toBe(100);
 
-    // Staff confirms another fresh order through the status flow
+    // Online orders belong to the online team: shop staff cannot touch them.
     const fresh = await app.request("/api/store/orders", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenA}` },
       body: JSON.stringify({ shopId: "shop_test", items: [{ shopProductId: "sp1", qty: 1 }], fulfilment: "pickup" }),
     });
+    expect(fresh.status).toBe(201);
     const freshId = ((await fresh.json()) as any).order.id;
     const staff = await login(app, "staff@test.local", "staffpass1");
-    const st = await app.request(`/api/orders/${freshId}/status`, {
+    const st = await app.request(`/api/online/orders/${freshId}/status`, {
       method: "PATCH",
       headers: authHeaders(staff),
       body: JSON.stringify({ status: "confirmed" }),
     });
-    expect(st.status).toBe(200);
+    expect(st.status).toBe(403);
   });
 
   it("rejects an unknown/legacy-style productId line; shopProductId-only checkout decrements ShopProduct", async () => {
@@ -362,7 +352,7 @@ describe("storefront (global online identity on core backend)", () => {
     const legacy = await post([{ productId: "ptest1", qty: 1 }]);
     expect(legacy.status).toBe(400);
     expect(((await legacy.json()) as any).code).toBe("VALIDATION");
-    expect(await p.order.count({ where: { shopId: "shop_test" } })).toBe(0);
+    expect(await p.onlineOrder.count({ where: { shopId: "shop_test" } })).toBe(0);
     expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(100);
 
     const ok = await post([{ shopProductId: "sp1", qty: 2 }]);
@@ -370,7 +360,7 @@ describe("storefront (global online identity on core backend)", () => {
     const order = ((await ok.json()) as any).order;
     expect(order.items[0].shopProductId).toBe("sp1");
     expect(order.items[0].productId).toBeUndefined();
-    expect(await p.order.count({ where: { shopId: "shop_test" } })).toBe(1);
+    expect(await p.onlineOrder.count({ where: { shopId: "shop_test" } })).toBe(1);
     expect(Number((await p.shopProduct.findUniqueOrThrow({ where: { id: "sp1" } })).stockQuantity)).toBe(98);
   });
 
@@ -387,7 +377,7 @@ describe("storefront (global online identity on core backend)", () => {
     expect(data.categories).not.toContain("OfflineOnly");
   });
 
-  it("analytics top products are keyed by shopProductId", async () => {
+  it("keeps online sales out of the offline analytics", async () => {
     const reg = await registerGlobal({}, "9876543280", "analytics@online.test");
     expect(reg.status).toBe(201);
     const token = ((await reg.json()) as any).accessToken as string;
@@ -402,8 +392,7 @@ describe("storefront (global online identity on core backend)", () => {
     const summary = await app.request("/api/analytics/summary?preset=7d", { headers: authHeaders(staff) });
     expect(summary.status).toBe(200);
     const data = (await summary.json()) as any;
-    expect(data.topProducts.length).toBe(1);
-    expect(data.topProducts[0].shopProductId).toBe("sp1");
-    expect(data.topProducts[0].productId).toBeUndefined();
+    // OnlineOrder is a separate domain: the shop analytics never sees it.
+    expect(data.topProducts.length).toBe(0);
   });
 });

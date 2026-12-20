@@ -81,14 +81,9 @@ async function seedShop(shopIndex: number, code: string, name: string, city: str
   const shop = await prisma.shop.upsert({
     where: { code },
     update: { name, city, address, isActive: true, deletedAt: null },
-    create: { id: `shop_${shopIndex}`, code, name, address, city, isOnlineEnabled: shopIndex === 1, isActive: true, avgPrepMinutes: 20 },
+    create: { id: `shop_${shopIndex}`, code, name, address, city, isActive: true },
   });
   console.log(`[SEED] Shop ${shopIndex}: ${shop.id} — ${shop.name} (${city})`);
-
-  await prisma.shop.updateMany({
-    where: { id: shop.id, avgPrepMinutes: null },
-    data: { avgPrepMinutes: 20 },
-  });
 
   await prisma.shop.updateMany({
     where: { id: shop.id, receiptName: null },
@@ -137,15 +132,11 @@ async function seedShop(shopIndex: number, code: string, name: string, city: str
 
   console.log(`[SEED] Shop ${shopIndex} counters: ${counter1.name}, ${counter2.name}`);
 
-  let onlineCount = 0;
   for (const p of products) {
     // Loose products are sold by rate_per_kg; packaged ones by price.
     const sell = p.price ?? p.rate_per_kg ?? 0;
     const cost = p.costPrice ?? round2(sell * 0.78);
     const lowStockThreshold = p.lowStockThreshold ?? 10;
-    const makeOnline = shopIndex === 1 && onlineCount < 12 && sell > 0;
-    const onlinePrice = makeOnline ? round2(sell * 1.1) : null;
-    if (makeOnline) onlineCount++;
 
     const listingData = {
       shopId: shop.id,
@@ -159,8 +150,6 @@ async function seedShop(shopIndex: number, code: string, name: string, city: str
       // The master barcode is global; no shop-specific override in the demo data.
       shopBarcode: null,
       deletedAt: null,
-      isOnline: makeOnline,
-      onlinePrice,
     };
     const product = await prisma.shopProduct.upsert({
       where: { id: `p${shopIndex}_${p.id}` },
@@ -222,12 +211,16 @@ async function main() {
   // Brand online team: separate accounts, no shop and no counter.
   const onlineHash = await hash(process.env.SEED_ONLINE_PASSWORD || "online123");
   await upsertUserByEmail({ email: "online@gbretail.local", name: "Online Owner", passwordHash: onlineHash, role: "ONLINE_OWNER", shopId: null });
-  await upsertUserByEmail({ email: "online-staff@gbretail.local", name: "Online Staff", passwordHash: onlineHash, role: "ONLINE_STAFF", shopId: null });
+  const onlineStaff = await upsertUserByEmail({ email: "online-staff@gbretail.local", name: "Online Staff", passwordHash: onlineHash, role: "ONLINE_STAFF", shopId: null });
 
   // One brand online presence, fulfilled from shop 1 over its physical stock.
   await prisma.onlineSetting.upsert({
     where: { id: "main" },
-    update: { isEnabled: true, defaultShopId: shop1.id },
+    update: {
+      isEnabled: true, defaultShopId: shop1.id,
+      pickupEnabled: true, deliveryEnabled: true, codEnabled: true, upiEnabled: true,
+      deliveryFee: 0, freeDeliveryAbove: null, minOrderAmount: 0, onlineNote: null, avgPrepMinutes: 20,
+    },
     create: {
       id: "main", isEnabled: true, defaultShopId: shop1.id,
       pickupEnabled: true, deliveryEnabled: true, codEnabled: true, upiEnabled: true,
@@ -251,6 +244,65 @@ async function main() {
     });
   }
 
+  // Storefront customers and demo online orders. Online customers are their
+  // own table: they are never shop Customer rows.
+  const customerHash = await hash(process.env.SEED_CUSTOMER_PASSWORD || "customer123");
+  const onlineCustomers = [
+    { id: "online_cust_1", name: "Ravi Kumar", phone: "9876500001", email: "ravi@online.local", address: "12 MG Road" },
+    { id: "online_cust_2", name: "Asha Sharma", phone: "9876500002", email: "asha@online.local", address: "8 Park Street" },
+  ];
+  for (const cust of onlineCustomers) {
+    await prisma.onlineUser.upsert({
+      where: { id: cust.id },
+      update: { ...cust, passwordHash: customerHash },
+      create: { ...cust, passwordHash: customerHash },
+    });
+  }
+
+  const demoLines = products.slice(0, 2).map((p) => {
+    const qty = p.is_loose ? 1.5 : 2;
+    const unitPrice = p.is_loose ? (p.rate_per_kg ?? 0) : (p.price ?? 0);
+    return { p, qty, unitPrice, lineTotal: round2(unitPrice * qty) };
+  });
+  const demoSubtotal = round2(demoLines.reduce((sum, l) => sum + l.lineTotal, 0));
+  const onlineOrderSeeds = [
+    {
+      id: "online_order_1", orderNumber: "WEB-SEED-0001", onlineUserId: "online_cust_1",
+      status: "pending" as const, paymentMethod: "cod" as const, fulfilment: "delivery" as const,
+      handledByUserId: null, deliveryAddress: "12 MG Road", deliveryPhone: "9876500001",
+    },
+    {
+      id: "online_order_2", orderNumber: "WEB-SEED-0002", onlineUserId: "online_cust_2",
+      status: "delivered" as const, paymentMethod: "upi" as const, fulfilment: "pickup" as const,
+      handledByUserId: onlineStaff.id, deliveryAddress: null, deliveryPhone: "9876500002",
+    },
+  ];
+  for (const o of onlineOrderSeeds) {
+    const items = demoLines.map((l) => ({
+      masterProductId: `m_${l.p.id}`,
+      shopProductId: `p1_${l.p.id}`,
+      name: l.p.name,
+      unit: l.p.unit ?? "pcs",
+      isLoose: l.p.is_loose,
+      quantity: l.p.is_loose ? null : l.qty,
+      weight: l.p.is_loose ? l.qty : null,
+      unitPrice: l.unitPrice,
+      lineTotal: l.lineTotal,
+      costPrice: l.p.costPrice ?? round2(l.unitPrice * 0.78),
+    }));
+    const header = {
+      orderNumber: o.orderNumber, shopId: shop1.id, onlineUserId: o.onlineUserId,
+      handledByUserId: o.handledByUserId, status: o.status, fulfilment: o.fulfilment,
+      deliveryAddress: o.deliveryAddress, deliveryPhone: o.deliveryPhone,
+      subtotal: demoSubtotal, deliveryFee: 0, total: demoSubtotal, paymentMethod: o.paymentMethod,
+    };
+    await prisma.onlineOrder.upsert({
+      where: { id: o.id },
+      update: { ...header, items: { deleteMany: {}, create: items } },
+      create: { id: o.id, ...header, items: { create: items } },
+    });
+  }
+
   // Now that every listing points at a shared master, drop the per-shop demo
   // masters an older seed left behind. Only unused demo rows are removed.
   const obsoleteIds = products.flatMap((p) => [1, 2, 3].map((shopIndex) => `m${shopIndex}_${p.id}`));
@@ -262,6 +314,7 @@ async function main() {
   const pwSource = process.env.SEED_SUPER_PASSWORD ? "SEED_* env (custom)" : "defaults (super123/owner123/staff123)";
   console.log(`[SEED] Users: super@gbretail.local / owner1@shop.local / owner2@shop.local / owner3@shop.local / staff1@shop.local / staff2@shop.local / staff3@shop.local (pw: ${pwSource})`);
   console.log(`[SEED] Online team: online@gbretail.local / online-staff@gbretail.local (pw: ${process.env.SEED_ONLINE_PASSWORD ? "SEED_ONLINE_PASSWORD" : "online123"})`);
+  console.log(`[SEED] Storefront: ${onlineCustomers.length} online customers, ${onlineOrderSeeds.length} demo online orders (pw: ${process.env.SEED_CUSTOMER_PASSWORD ? "SEED_CUSTOMER_PASSWORD" : "customer123"})`);
   console.log(`[SEED] Shops: ${shop1.name} (${shop1.code}), ${shop2.name} (${shop2.code}), ${shop3.name} (${shop3.code})`);
 }
 

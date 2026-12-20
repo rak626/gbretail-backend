@@ -475,7 +475,6 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
     const body: any = await c.req.json();
     const { setting, shop } = await getOnlineConfig();
     const shopId = shop.id;
-    orderShopId = shopId;
     if (body.shopId && String(body.shopId) !== shopId) {
       return c.json({ error: "Online orders are fulfilled by the brand's store", code: "SHOP_MISMATCH" }, 409);
     }
@@ -518,7 +517,7 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
       ? fingerprint({ total, fulfilment, shopId, items: lines.map((l) => ({ listingId: l.listing.id, qty: l.qty, lineTotal: l.lineTotal })), customer: cust.id })
       : null;
     if (idemKey) {
-      const dup: any = await prisma.order.findFirst({ where: { shopId, idempotencyKey: idemKey }, include: { items: true } });
+      const dup: any = await prisma.onlineOrder.findFirst({ where: { idempotencyKey: idemKey }, include: { items: true } });
       if (dup) {
         if (dup.idempotencyFingerprint && dup.idempotencyFingerprint !== orderFingerprint) {
           return c.json({ error: "Idempotency-Key already used for a different bill", code: "IDEMPOTENCY_KEY_REUSED" }, 422);
@@ -528,57 +527,39 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
     }
 
     const notes = body.notes ? String(body.notes).trim().slice(0, 500) : null;
-    // Keep the per-shop POS customer row in sync: shop history, khata and
-    // stats keep working, while onlineUserId links the brand account.
-    let posCust: any = await prisma.customer.findFirst({ where: { shopId, phone: cust.phone, deletedAt: null } });
-    if (!posCust) {
-      posCust = await prisma.customer.create({
-        data: { shopId, name: cust.name, phone: cust.phone, email: cust.email, address: cust.address ?? null, balance: 0 },
-      });
-    } else if ((!posCust.email && cust.email) || (!posCust.address && cust.address)) {
-      posCust = await prisma.customer.update({
-        where: { id: posCust.id },
-        data: {
-          ...(posCust.email ? {} : { email: cust.email }),
-          ...(posCust.address ? {} : { address: cust.address }),
-        },
-      });
-    }
-
     const order: any = await prisma.$transaction(async (tx: any) => {
       const seq = await tx.onlineOrderSeq.upsert({ where: { id: "main" }, update: { lastNo: { increment: 1 } }, create: { id: "main", lastNo: 1 } });
       const { yyyy, mm, dd } = istDateParts();
       const orderNumber = `WEB-${yyyy}${mm}${dd}-${String(seq.lastNo).padStart(4, "0")}`;
       const stockLines = lines.map((l) => ({ shopProductId: l.sp.id, qty: l.qty, name: l.listing.masterProduct.name }));
       const allocations = await allocateShopBatches(tx, stockLines);
-      const created = await tx.order.create({
+      const created = await tx.onlineOrder.create({
         data: {
-          orderNumber, shopId, userId: null, total, discount: 0,
-          paymentMethod: paymentMethod === "upi" ? "upi" : "cash",
-          customerId: posCust.id, onlineUserId: cust.id, status: "pending",
-          channel: "online", fulfilment, deliveryAddress, deliveryPhone, notes,
+          orderNumber, shopId, onlineUserId: cust.id,
+          status: "pending", fulfilment, deliveryAddress, deliveryPhone, notes,
+          subtotal: gross, deliveryFee, total,
+          paymentMethod: paymentMethod === "upi" ? "upi" : "cod",
           ...(idemKey ? { idempotencyKey: idemKey, idempotencyFingerprint: orderFingerprint } : {}),
           items: {
             create: lines.map((l, i) => ({
+              masterProductId: l.listing.masterProductId,
               shopProductId: l.sp.id,
               shopProductBatchId: allocations[i].batchId,
               batchAllocations: allocations[i].allocations.length ? allocations[i].allocations : undefined,
               name: l.listing.masterProduct.name,
-              price: l.unitPrice,
               unit: l.listing.masterProduct.unit ?? "pcs",
+              isLoose: !!l.listing.masterProduct.is_loose,
               quantity: l.listing.masterProduct.is_loose ? null : l.qty,
               weight: l.listing.masterProduct.is_loose ? l.qty : null,
-              lineTotal: l.lineTotal, isCustom: false,
+              unitPrice: l.unitPrice,
+              lineTotal: l.lineTotal,
               costPrice: dec(l.sp.costPrice),
-              category: l.listing.masterProduct.category ?? null,
             })),
           },
         },
         include: { items: true },
       });
       await decrementShopStock(tx, shopId, lines.map((l, i) => ({ shopProductId: l.sp.id, qty: l.qty, allocations: allocations[i].allocations })));
-      const now = new Date();
-      await tx.customer.update({ where: { id: posCust.id }, data: { totalSpent: { increment: total }, totalOrders: { increment: 1 }, lastOrderAt: now } });
       return created;
     });
     try {
@@ -592,7 +573,7 @@ store.post("/orders", requireCustomerAuth as any, async (c) => {
       const msg = e instanceof Error ? e.message : "";
       if (msg.includes("P2002")) {
         try {
-          const winner: any = await prisma.order.findFirst({ where: { shopId: orderShopId ?? undefined, idempotencyKey: idemKey }, include: { items: true } });
+          const winner: any = await prisma.onlineOrder.findFirst({ where: { idempotencyKey: idemKey }, include: { items: true } });
           if (winner) return c.json({ order: winner, idempotentReplay: true });
         } catch { /* fall through */ }
       }
@@ -608,7 +589,7 @@ store.get("/orders/mine", requireCustomerAuth as any, async (c) => {
   try {
     const cust: any = (c as any).get("customer");
     const limit = Math.min(parseInt(c.req.query("limit") ?? "20", 10) || 20, 50);
-    const orders = await prisma.order.findMany({
+    const orders = await prisma.onlineOrder.findMany({
       where: { onlineUserId: cust.id, deletedAt: null },
       include: { items: true, shop: { select: { id: true, name: true } } },
       orderBy: { createdAt: "desc" }, take: limit,
@@ -625,24 +606,20 @@ store.post("/orders/:id/cancel", requireCustomerAuth as any, async (c) => {
   try {
     const cust: any = (c as any).get("customer");
     const id = c.req.param("id");
-    const existing: any = await prisma.order.findUnique({ where: { id }, include: { items: true } });
+    const existing: any = await prisma.onlineOrder.findUnique({ where: { id }, include: { items: true } });
     if (!existing || existing.deletedAt) return c.json({ error: "Order not found", code: "NOT_FOUND" }, 404);
     if (existing.onlineUserId !== cust.id) return c.json({ error: "Forbidden", code: "FORBIDDEN" }, 403);
     if (existing.status !== "pending") return c.json({ error: "Only pending orders can be cancelled", code: "NOT_CANCELLABLE" }, 409);
-    const total = dec(existing.total);
     await prisma.$transaction(async (tx: any) => {
-      await tx.order.update({ where: { id }, data: { status: "cancelled" } });
+      await tx.onlineOrder.update({ where: { id }, data: { status: "cancelled" } });
       for (const it of existing.items) {
-        // Restores the exact FEFO split recorded at checkout (legacy rows fall
-        // back to their single batch id), then resolves any low-stock alert.
+        // Restores the exact FEFO split recorded at checkout, then resolves
+        // any low-stock alert.
         const spid = await restoreOrderItemStock(tx, it);
         if (spid) await resolveOpenAlerts(tx, String(existing.shopId), spid);
       }
-      if (existing.customerId) {
-        await tx.customer.updateMany({ where: { id: existing.customerId }, data: { totalSpent: { decrement: total }, totalOrders: { decrement: 1 } } });
-      }
     });
-    const updated = await prisma.order.findUnique({ where: { id }, include: { items: true } });
+    const updated = await prisma.onlineOrder.findUnique({ where: { id }, include: { items: true } });
     return c.json({ order: updated });
   } catch (e) {
     const appErr = toAppError(e);

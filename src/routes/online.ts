@@ -14,7 +14,6 @@ import {
   requireAuth,
   requireOnlineOwner,
   requireOnlineRole,
-  requireOnlineTeam,
 } from "../middleware/auth.js";
 
 const online = new Hono();
@@ -59,10 +58,9 @@ async function getSetting() {
 
 const ORDER_INCLUDE = {
   items: { where: { deletedAt: null } },
-  customer: { select: { id: true, name: true, phone: true } },
   onlineUser: { select: { id: true, name: true, phone: true } },
   handledByUser: { select: { id: true, name: true } },
-} satisfies Prisma.OrderInclude;
+} satisfies Prisma.OnlineOrderInclude;
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -330,14 +328,14 @@ online.delete(
 // GET /api/online/orders?status&search&cursor&limit
 online.get(
   "/orders",
-  requireOnlineTeam as any,
+  requireOnlineRole as any,
   route(async (c) => {
     const status = (c.req.query("status") ?? "").trim();
     const search = (c.req.query("search") ?? "").trim();
     const cursor = (c.req.query("cursor") ?? "").trim();
     const limit = Math.min(Math.max(parseInt(c.req.query("limit") ?? "50", 10) || 50, 1), 100);
 
-    const where: Prisma.OrderWhereInput = { channel: "online" };
+    const where: Prisma.OnlineOrderWhereInput = {};
     if (cursor) {
       // Cursor is base64url(createdAt ISO | id), matching the createdAt desc,
       // id desc ordering below.
@@ -355,12 +353,11 @@ online.get(
       where.OR = [
         { orderNumber: { contains: search, mode: "insensitive" } },
         { deliveryPhone: { contains: search } },
-        { customer: { name: { contains: search, mode: "insensitive" } } },
         { onlineUser: { name: { contains: search, mode: "insensitive" } } },
       ];
     }
 
-    const rows = await prisma.order.findMany({
+    const rows = await prisma.onlineOrder.findMany({
       where,
       include: ORDER_INCLUDE,
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -377,19 +374,19 @@ online.get(
 // GET /api/online/orders/:id
 online.get(
   "/orders/:id",
-  requireOnlineTeam as any,
+  requireOnlineRole as any,
   route(async (c) => {
-    const order = await prisma.order.findUnique({ where: { id: c.req.param("id") }, include: ORDER_INCLUDE });
-    if (!order || order.channel !== "online" || order.deletedAt) throw new AppError(404, "Order not found", "NOT_FOUND");
+    const order = await prisma.onlineOrder.findUnique({ where: { id: c.req.param("id") }, include: ORDER_INCLUDE });
+    if (!order || order.deletedAt) throw new AppError(404, "Order not found", "NOT_FOUND");
     return c.json({ order });
   }),
 );
 
-// PATCH /api/online/orders/:id/status — online owner and staff both progress
-// orders. Cancelling restores every FEFO batch that the order consumed.
+// PATCH /api/online/orders/:id/status — online owner, staff and platform admin
+// progress orders. Cancelling restores every FEFO batch the order consumed.
 online.patch(
   "/orders/:id/status",
-  requireOnlineTeam as any,
+  requireOnlineRole as any,
   route(async (c) => {
     const id = c.req.param("id");
     const actor = currentUser(c)!;
@@ -400,9 +397,8 @@ online.patch(
       throw new AppError(400, "Invalid status (confirmed|packed|out_for_delivery|delivered|cancelled)", "VALIDATION");
     }
 
-    const existing = await prisma.order.findUnique({ where: { id }, include: { items: true } });
+    const existing = await prisma.onlineOrder.findUnique({ where: { id }, include: { items: true } });
     if (!existing || existing.deletedAt) throw new AppError(404, "Order not found", "NOT_FOUND");
-    if (existing.channel !== "online") throw new AppError(400, "Not an online order", "NOT_ONLINE");
 
     const cur = String(existing.status);
     const transitions: Record<string, string[]> = {
@@ -416,10 +412,9 @@ online.patch(
     }
 
     if (next === "cancelled") {
-      const total = Number(existing.total ?? 0);
       await prisma.$transaction(async (tx) => {
-        const moved = await tx.order.updateMany({
-          where: { id, status: cur as any, channel: "online", deletedAt: null },
+        const moved = await tx.onlineOrder.updateMany({
+          where: { id, status: cur as any, deletedAt: null },
           data: { status: "cancelled", handledByUserId: actor.userId },
         });
         if (moved.count === 0) throw new AppError(409, "Order changed meanwhile — reload", "STATUS_CONFLICT");
@@ -432,144 +427,160 @@ online.patch(
         for (const spid of restoredIds) {
           const sp = await tx.shopProduct.findUnique({ where: { id: spid }, select: { stockQuantity: true, lowStockThreshold: true } });
           if (sp && dec(sp.stockQuantity) > dec(sp.lowStockThreshold ?? 10)) {
-            await resolveOpenAlerts(tx, String(existing.shopId), spid);
+            await resolveOpenAlerts(tx, existing.shopId, spid);
           }
-        }
-        if (existing.customerId) {
-          await tx.customer.updateMany({
-            where: { id: existing.customerId },
-            data: { totalSpent: { decrement: total }, totalOrders: { decrement: 1 } },
-          });
         }
       });
     } else {
-      const moved = await prisma.order.updateMany({
-        where: { id, status: cur as any, channel: "online", deletedAt: null },
+      const moved = await prisma.onlineOrder.updateMany({
+        where: { id, status: cur as any, deletedAt: null },
         data: { status: next as any, handledByUserId: actor.userId },
       });
       if (moved.count === 0) throw new AppError(409, "Order changed meanwhile — reload", "STATUS_CONFLICT");
     }
 
-    const order = await prisma.order.findUnique({ where: { id }, include: ORDER_INCLUDE });
+    const order = await prisma.onlineOrder.findUnique({ where: { id }, include: ORDER_INCLUDE });
     return c.json({ order });
   }),
 );
 
 // ---------------------------------------------------------------------------
-// Online team (brand-level users, no shop/counter)
+// Online customers (brand storefront accounts, never shop Customers)
 // ---------------------------------------------------------------------------
 
-const STAFF_SELECT = {
-  id: true,
-  email: true,
-  name: true,
-  role: true,
-  isActive: true,
-  createdAt: true,
-} satisfies Prisma.UserSelect;
-
-// GET /api/online/staff
+// GET /api/online/customers?search&cursor&limit
 online.get(
-  "/staff",
-  requireOnlineOwner as any,
+  "/customers",
+  requireOnlineRole as any,
   route(async (c) => {
-    const staff = await prisma.user.findMany({
-      where: { deletedAt: null, role: { in: ["ONLINE_OWNER", "ONLINE_STAFF"] } },
-      select: STAFF_SELECT,
-      orderBy: { createdAt: "desc" },
+    const search = (c.req.query("search") ?? "").trim();
+    const cursor = (c.req.query("cursor") ?? "").trim();
+    const limit = Math.min(Math.max(parseInt(c.req.query("limit") ?? "25", 10) || 25, 1), 100);
+
+    const where: Prisma.OnlineUserWhereInput = {};
+    if (cursor) {
+      try {
+        const [ts, id] = Buffer.from(cursor, "base64url").toString().split("|");
+        const createdAt = new Date(ts);
+        if (isNaN(createdAt.getTime()) || !id) throw new Error("bad cursor");
+        where.AND = [{ OR: [{ createdAt: { lt: createdAt } }, { createdAt, id: { lt: id } }] }];
+      } catch {
+        // Malformed cursor: behave like the first page.
+      }
+    }
+    if (search) {
+      where.OR = [
+        { name: { contains: search, mode: "insensitive" } },
+        { phone: { contains: search } },
+        { email: { contains: search, mode: "insensitive" } },
+      ];
+    }
+
+    const rows = await prisma.onlineUser.findMany({
+      where,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: limit + 1,
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        email: true,
+        address: true,
+        createdAt: true,
+        _count: { select: { onlineOrders: true } },
+      },
     });
-    return c.json({ staff });
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    const sums = page.length
+      ? await prisma.onlineOrder.groupBy({
+          by: ["onlineUserId"],
+          where: { onlineUserId: { in: page.map((u) => u.id) }, deletedAt: null, status: { not: "cancelled" } },
+          _sum: { total: true },
+        })
+      : [];
+    const spent = new Map(sums.map((s) => [s.onlineUserId, dec(s._sum.total ?? 0)]));
+    const customers = page.map((u) => ({
+      ...u,
+      orderCount: u._count.onlineOrders,
+      totalSpent: spent.get(u.id) ?? 0,
+    }));
+    const last = page[page.length - 1];
+    const nextCursor = hasMore && last ? Buffer.from(`${last.createdAt.toISOString()}|${last.id}`).toString("base64url") : null;
+    return c.json({ customers, nextCursor });
   }),
 );
 
-// POST /api/online/staff
-online.post(
-  "/staff",
-  requireOnlineOwner as any,
-  route(async (c) => {
-    const body = (await c.req.json()) as Record<string, unknown>;
-    const email = String(body.email ?? "").trim().toLowerCase();
-    const password = String(body.password ?? "");
-    const name = String(body.name ?? "").trim();
-    if (!email || !password || !name) throw new AppError(400, "email, password, name required", "VALIDATION");
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new AppError(400, "Invalid email", "VALIDATION");
-    if (password.length < 8) throw new AppError(400, "Password must be >=8 chars", "VALIDATION");
-    if (name.length > 80) throw new AppError(400, "Name too long", "VALIDATION");
-    const dup = await prisma.user.findFirst({ where: { email } });
-    if (dup) throw new AppError(409, "Email already exists", "EMAIL_TAKEN");
+// ---------------------------------------------------------------------------
+// Online analytics (online orders only; offline cash/khata stays elsewhere)
+// ---------------------------------------------------------------------------
 
-    const staff = await prisma.user.create({
-      data: { email, passwordHash: await hashPassword(password), name, role: "ONLINE_STAFF", shopId: null, counterId: null },
-      select: STAFF_SELECT,
+// GET /api/online/analytics?days=30
+online.get(
+  "/analytics",
+  requireOnlineRole as any,
+  route(async (c) => {
+    const days = Math.min(Math.max(parseInt(c.req.query("days") ?? "30", 10) || 30, 1), 365);
+    const since = new Date();
+    since.setHours(0, 0, 0, 0);
+    since.setDate(since.getDate() - (days - 1));
+
+    const live = { orderDate: { gte: since }, deletedAt: null, status: { not: "cancelled" as any } };
+    const [orders, totals, statusRows, customerCount, perCustomer, topItems, trendRows] = await Promise.all([
+      prisma.onlineOrder.count({ where: { orderDate: { gte: since }, deletedAt: null } }),
+      prisma.onlineOrder.aggregate({ where: live, _sum: { total: true }, _avg: { total: true } }),
+      prisma.onlineOrder.groupBy({
+        by: ["status"],
+        where: { orderDate: { gte: since }, deletedAt: null },
+        _count: { _all: true },
+      }),
+      prisma.onlineUser.count(),
+      prisma.onlineOrder.groupBy({
+        by: ["onlineUserId"],
+        where: { deletedAt: null, status: { not: "cancelled" } },
+        _count: { _all: true },
+      }),
+      prisma.onlineOrderItem.groupBy({
+        by: ["name"],
+        where: { deletedAt: null, onlineOrder: live },
+        _sum: { lineTotal: true, quantity: true, weight: true },
+        orderBy: { _sum: { lineTotal: "desc" } },
+        take: 10,
+      }),
+      prisma.onlineOrder.findMany({ where: live, select: { orderDate: true, total: true } }),
+    ]);
+
+    const byDay = new Map<string, { date: string; orders: number; revenue: number }>();
+    for (let i = 0; i < days; i++) {
+      const d = new Date(since);
+      d.setDate(since.getDate() + i);
+      const key = d.toISOString().slice(0, 10);
+      byDay.set(key, { date: key, orders: 0, revenue: 0 });
+    }
+    for (const row of trendRows) {
+      const bucket = byDay.get(row.orderDate.toISOString().slice(0, 10));
+      if (!bucket) continue;
+      bucket.orders += 1;
+      bucket.revenue = Number((bucket.revenue + dec(row.total)).toFixed(2));
+    }
+
+    return c.json({
+      rangeDays: days,
+      summary: {
+        orders,
+        revenue: dec(totals._sum.total ?? 0),
+        avgOrderValue: Number(dec(totals._avg.total ?? 0).toFixed(2)),
+        customers: customerCount,
+        repeatCustomers: perCustomer.filter((r) => r._count._all > 1).length,
+      },
+      statusCounts: Object.fromEntries(statusRows.map((r) => [r.status, r._count._all])),
+      daily: [...byDay.values()],
+      topProducts: topItems.map((t) => ({
+        name: t.name,
+        revenue: dec(t._sum.lineTotal ?? 0),
+        qty: dec(t._sum.quantity ?? 0) + dec(t._sum.weight ?? 0),
+      })),
     });
-    return c.json({ staff }, 201);
-  }),
-);
-
-// PATCH /api/online/staff/:id
-online.patch(
-  "/staff/:id",
-  requireOnlineOwner as any,
-  route(async (c) => {
-    const id = c.req.param("id");
-    const target = await prisma.user.findUnique({ where: { id } });
-    if (!target || target.deletedAt || target.role !== "ONLINE_STAFF") {
-      throw new AppError(404, "Online staff not found", "NOT_FOUND");
-    }
-    const body = (await c.req.json()) as Record<string, unknown>;
-    const data: Prisma.UserUpdateInput = {};
-    if (body.name !== undefined) {
-      const name = String(body.name).trim();
-      if (!name || name.length > 80) throw new AppError(400, "Invalid name", "VALIDATION");
-      data.name = name;
-    }
-    if (body.email !== undefined) {
-      const email = String(body.email).trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new AppError(400, "Invalid email", "VALIDATION");
-      const dup = await prisma.user.findFirst({ where: { email, deletedAt: null, NOT: { id } } });
-      if (dup) throw new AppError(409, "Email already exists", "EMAIL_TAKEN");
-      data.email = email;
-    }
-    if (body.password !== undefined) {
-      const password = String(body.password);
-      if (password.length < 8) throw new AppError(400, "Password must be >=8 chars", "VALIDATION");
-      data.passwordHash = await hashPassword(password);
-      data.tokenVersion = { increment: 1 };
-    }
-    if (body.isActive !== undefined) {
-      if (id === currentUser(c)!.userId) throw new AppError(403, "Cannot change your own status", "FORBIDDEN");
-      data.isActive = Boolean(body.isActive);
-      data.tokenVersion = { increment: 1 };
-    }
-    if (Object.keys(data).length === 0) throw new AppError(400, "No valid fields", "VALIDATION");
-
-    const staff = await prisma.user.update({ where: { id }, data, select: STAFF_SELECT });
-    if (data.tokenVersion) {
-      await prisma.session.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } });
-    }
-    return c.json({ staff });
-  }),
-);
-
-// DELETE /api/online/staff/:id — soft delete + revoke sessions.
-online.delete(
-  "/staff/:id",
-  requireOnlineOwner as any,
-  route(async (c) => {
-    const id = c.req.param("id");
-    if (id === currentUser(c)!.userId) throw new AppError(400, "Cannot delete self", "VALIDATION");
-    const target = await prisma.user.findUnique({ where: { id } });
-    if (!target || target.deletedAt || target.role !== "ONLINE_STAFF") {
-      throw new AppError(404, "Online staff not found", "NOT_FOUND");
-    }
-    await prisma.$transaction(async (tx) => {
-      await tx.user.update({
-        where: { id },
-        data: { deletedAt: new Date(), isActive: false, tokenVersion: { increment: 1 } },
-      });
-      await tx.session.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } });
-    });
-    return c.json({ staff: { id }, softDeleted: true });
   }),
 );
 
@@ -586,9 +597,9 @@ online.get(
     start.setHours(0, 0, 0, 0);
 
     const [pendingOrders, inProgressOrders, deliveredToday, listingTotal, listingEnabled] = await Promise.all([
-      prisma.order.count({ where: { channel: "online", status: "pending", deletedAt: null } }),
-      prisma.order.count({ where: { channel: "online", status: { in: ["confirmed", "packed", "out_for_delivery"] }, deletedAt: null } }),
-      prisma.order.count({ where: { channel: "online", status: "delivered", orderDate: { gte: start }, deletedAt: null } }),
+      prisma.onlineOrder.count({ where: { status: "pending", deletedAt: null } }),
+      prisma.onlineOrder.count({ where: { status: { in: ["confirmed", "packed", "out_for_delivery"] }, deletedAt: null } }),
+      prisma.onlineOrder.count({ where: { status: "delivered", orderDate: { gte: start }, deletedAt: null } }),
       prisma.onlineListing.count(),
       prisma.onlineListing.count({ where: { isEnabled: true } }),
     ]);

@@ -167,15 +167,6 @@ export async function requireOnlineOwner(c: Context, next: Next) {
   await next();
 }
 
-// The online order queue is the online team's workspace. The platform admin
-// configures the storefront but does not handle customer orders.
-export async function requireOnlineTeam(c: Context, next: Next) {
-  const user = c.get("user") as JwtPayload | undefined;
-  if (!user) return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
-  if (!isOnlineRole(user.role)) return forbidden(c, "Forbidden — requires an online role");
-  await next();
-}
-
 // Shop configuration/management writes are owner-only; SUPER_ADMIN is denied
 // for shop-scoped writes (it manages the platform, not a shop).
 export async function requireShopManage(c: Context, next: Next) {
