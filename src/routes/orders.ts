@@ -40,6 +40,16 @@ async function getNextShopOrderNumber(tx: any, shopId: string | null) {
   return `ORD-${yyyy}${mm}${dd}-${shopShort}-${seq}`;
 }
 
+// Units for an order line. Loose (weight-priced) lines are stored with quantity 0
+// and a positive weight, so a plain `quantity ?? weight` picks 0 and rejects or
+// zeroes them out. Prefer a positive weight, then fall back to the legacy
+// expression so genuinely invalid payloads (0/NaN with no weight) still fail.
+function lineQty(it: Record<string, unknown>): number {
+  const weight = Number(it.weight);
+  if (Number.isFinite(weight) && weight > 0) return weight;
+  return Number(it.quantity ?? it.weight ?? 1);
+}
+
 // GET /api/orders/next-number (must be before /:id)
 // Preview only — reads ShopOrderSeq without incrementing; POST / is authoritative.
 // Do not use for idempotency; POST / returns the authoritative number.
@@ -255,7 +265,7 @@ orders.post("/", async (c) => {
       const price = parseMoney((it as any).price);
       if (isNaN(lt) || lt < 0 || lt > MAX_MONEY) return c.json({ error: `Invalid lineTotal for ${(it as any).name}`, code: "VALIDATION" }, 400);
       if (isNaN(price) || price < 0 || price > MAX_MONEY) return c.json({ error: `Invalid price for ${(it as any).name}`, code: "VALIDATION" }, 400);
-      const q = Number((it as any).quantity ?? (it as any).weight ?? 1);
+      const q = lineQty(it);
       if (isNaN(q) || q <= 0) return c.json({ error: `Invalid quantity/weight for ${(it as any).name}`, code: "VALIDATION" }, 400);
       // lineTotal must match price × qty to the paise (integer-paise compare so
       // binary-float dust like 0.010000000000000009 never causes false rejects)
@@ -302,7 +312,7 @@ orders.post("/", async (c) => {
             shopProductId: (it.shopProductId as string) || null,
             name: String(it.name),
             price: (it as any).price,
-            qty: Number((it as any).quantity ?? (it as any).weight ?? 1),
+            qty: lineQty(it),
             lineTotal: (it as any).lineTotal,
           })),
           customer: customerId ? String(customerId) : `${normalizePhone(customerPhone) || ""}|${customerName ? String(customerName).trim() : ""}`,
@@ -496,7 +506,7 @@ orders.post("/", async (c) => {
       for (const it of items as Record<string, unknown>[]) {
         if (!it.isCustom && it.shopProductId) {
           const spid = String(it.shopProductId);
-          const qty = Number(it.quantity ?? it.weight ?? 1);
+          const qty = lineQty(it);
           if (qty <= 0) continue;
           const alloc = allocateShopBatch(spid, qty);
           if (shopBatchMap.has(spid) && !alloc.batchId) {
@@ -572,7 +582,7 @@ orders.post("/", async (c) => {
       for (const it of items as Record<string, unknown>[]) {
         if (!it.isCustom && it.shopProductId) {
           const spid = String(it.shopProductId);
-          const qty = Number(it.quantity ?? it.weight ?? 1);
+          const qty = lineQty(it);
           if (qty <= 0) continue;
           const alloc = itemAllocations.get(spid);
           if (!alloc) continue;
@@ -886,7 +896,7 @@ orders.delete("/:id", async (c) => {
       const restoredIds = new Set<string>();
       for (const it of (existing as any).items ?? []) {
         if (!it.isCustom) {
-          const qty = Number(it.quantity ?? it.weight ?? 0);
+          const qty = lineQty(it);
           if (qty > 0 && it.shopProductId) {
             const spid = String(it.shopProductId);
             await tx.shopProduct.updateMany({ where: { id: spid }, data: { stockQuantity: { increment: qty } } });
@@ -942,7 +952,7 @@ orders.post("/:id/restore", async (c) => {
         // Re-apply stock with availability check — fail if shop product deleted or insufficient
         for (const it of (existing as any).items ?? []) {
           if (!it.isCustom && it.shopProductId) {
-            const qty = Number(it.quantity ?? it.weight ?? 0);
+            const qty = lineQty(it);
             if (qty <= 0) continue;
             const spid = String(it.shopProductId);
             const sp = await tx.shopProduct.findUnique({ where: { id: spid } });
