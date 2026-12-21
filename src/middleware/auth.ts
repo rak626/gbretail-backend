@@ -167,6 +167,17 @@ export async function requireOnlineOwner(c: Context, next: Next) {
   await next();
 }
 
+// Read-only shop back-office data (batches/expiry): owners and the platform
+// admin, who inspects one shop at a time via ?shopId.
+export async function requireShopRead(c: Context, next: Next) {
+  const user = c.get("user") as JwtPayload | undefined;
+  if (!user) return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
+  if (user.role !== "SHOP_OWNER" && user.role !== "SUPER_ADMIN") {
+    return forbidden(c, "Forbidden — requires role: SHOP_OWNER");
+  }
+  await next();
+}
+
 // Shop configuration/management writes are owner-only; SUPER_ADMIN is denied
 // for shop-scoped writes (it manages the platform, not a shop).
 export async function requireShopManage(c: Context, next: Next) {

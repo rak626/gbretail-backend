@@ -64,4 +64,34 @@ describe("shop scoping", () => {
     expect(res.status).toBe(200);
     expect(((await res.json()) as any).shopProducts.length).toBeGreaterThan(0);
   });
+
+  it("super lists orders across shops and filters by shop and date", async () => {
+    const p = testPrisma();
+    const { hashPassword } = await import("../../src/lib/auth.js");
+    await p.user.create({
+      data: { email: "super3@test.local", name: "S3", passwordHash: await hashPassword("superpass1"), role: "SUPER_ADMIN" as any, shopId: null },
+    });
+    const headers = authHeaders(await login(app, "super3@test.local", "superpass1"));
+
+    await p.shop.create({ data: { id: "shop_other", code: "GB-OTHER", name: "Other" } });
+    const today = new Date();
+    const yesterday = new Date(today);
+    yesterday.setDate(yesterday.getDate() - 1);
+    const o1 = await p.order.create({ data: { orderNumber: "ORD-SUPER-1", shopId: "shop_test", total: 10, paymentMethod: "cash", createdAt: today } });
+    const o2 = await p.order.create({ data: { orderNumber: "ORD-SUPER-2", shopId: "shop_other", total: 20, paymentMethod: "cash", createdAt: yesterday } });
+
+    const all = await app.request("/api/orders?limit=100", { headers });
+    expect(all.status).toBe(200);
+    const allIds = ((await all.json()) as any).orders.map((o: any) => o.id);
+    expect(allIds).toEqual(expect.arrayContaining([o1.id, o2.id]));
+
+    const other = await app.request("/api/orders?shopId=shop_other&limit=100", { headers });
+    expect(((await other.json()) as any).orders.map((o: any) => o.id)).toEqual([o2.id]);
+
+    const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const todayOnly = await app.request(`/api/orders?from=${fmt(today)}&to=${fmt(today)}&limit=100`, { headers });
+    const todayIds = ((await todayOnly.json()) as any).orders.map((o: any) => o.id);
+    expect(todayIds).toContain(o1.id);
+    expect(todayIds).not.toContain(o2.id);
+  });
 });

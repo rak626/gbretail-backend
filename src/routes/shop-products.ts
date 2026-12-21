@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { Prisma, type ShopProduct, type ShopProductBatch } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
 import { getShopScope } from "../lib/shopScope.js";
-import { canBrowseMasterCatalog, requireAuth, requireInventoryWrite, requireOfflineRole, requireShopManage } from "../middleware/auth.js";
+import { canBrowseMasterCatalog, requireAuth, requireInventoryWrite, requireOfflineRole, requireShopManage, requireShopRead } from "../middleware/auth.js";
 import type { JwtPayload } from "../lib/auth.js";
 import { dec, MAX_MONEY, parseMoney } from "../lib/money.js";
 import { AppError, toAppError } from "../lib/errors.js";
@@ -198,7 +198,7 @@ shopProducts.get("/master/:masterProductId", async (c) => {
 // ============================================================================
 
 // GET /api/shop-products/batches?shopProductId=&activeOnly=1
-shopProducts.get("/batches", requireShopManage, async (c) => {
+shopProducts.get("/batches", requireShopRead, async (c) => {
   const { shopId } = getShopScope(c);
   if (!shopId) return c.json({ error: "Shop not assigned", code: "NO_SHOP" }, 403);
   const shopProductId = c.req.query("shopProductId");
