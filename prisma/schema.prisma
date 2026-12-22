@@ -91,6 +91,8 @@ model Shop {
   // Receipt config (per-shop billing identity; NULL falls back to name/""/omitted).
   receiptName   String?
   gstin         String?
+  gstEnabled    Boolean   @default(false)
+  gstRate       Decimal   @default(0) @db.Decimal(5, 2)
   upiId         String?
   phone         String?
   email         String?
@@ -251,6 +253,7 @@ model Order {
   items         OrderItem[]
   total         Decimal       @db.Decimal(12, 2)
   discount      Decimal       @default(0) @db.Decimal(12, 2)
+  roundOff      Decimal       @default(0) @db.Decimal(12, 2)
   paymentMethod PaymentMethod
   // Split-tender breakdown (split rows only; NULL for cash/upi/khata).
   // cashAmount + upiAmount == total, enforced by CHECK constraint.
