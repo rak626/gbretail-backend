@@ -218,7 +218,7 @@ orders.post("/", async (c) => {
     const shop = await prisma.shop.findUnique({ where: { id: shopId! } });
     if (!shop || (shop as any).deletedAt || !(shop as any).isActive) return c.json({ error: "Shop not found or inactive", code: "NOT_FOUND" }, 404);
 
-    let { items, total, discount = 0, paymentMethod, customerId, customerName, customerPhone, status = "completed", creditDays, customDays, counterId, splitCash, splitUpi, overrideLimit } = body;
+    let { items, total, discount = 0, paymentMethod, customerId, customerName, customerPhone, status = "completed", creditDays, customDays, counterId, splitCash, splitUpi, overrideLimit, roundOff } = body;
 
     if (!Array.isArray(items) || items.length === 0) {
       return c.json({ error: "Items required", code: "VALIDATION" }, 400);
@@ -280,8 +280,16 @@ orders.post("/", async (c) => {
     if (isNaN(discount) || discount < 0 || discount > MAX_MONEY) return c.json({ error: "Discount must be >=0", code: "VALIDATION" }, 400);
     if (discount > gross) return c.json({ error: `Discount (${discount}) cannot exceed gross (${gross})`, code: "VALIDATION" }, 400);
     const netTotal = round2(gross - discount);
-    // Use netTotal as the order total (after discount)
-    total = netTotal;
+    // Round-off to nearest rupee (payable total); server-derived, client value checked if sent.
+    const derivedRoundOff = round2(Math.round(netTotal) - netTotal);
+    if (roundOff !== undefined && roundOff !== null) {
+      const sent = parseMoney(roundOff);
+      if (isNaN(sent) || Math.round(sent * 100) !== Math.round(derivedRoundOff * 100)) {
+        return c.json({ error: `roundOff mismatch: expected ${derivedRoundOff.toFixed(2)}`, code: "VALIDATION" }, 400);
+      }
+    }
+    // Payable total after round-off (after discount)
+    total = round2(netTotal + derivedRoundOff);
 
     // Split tender must cover the bill exactly, to the paise.
     let tenderCash: number | null = null;
@@ -291,8 +299,8 @@ orders.post("/", async (c) => {
       tenderUpi = parseMoney(splitUpi);
       if (isNaN(tenderCash) || tenderCash <= 0 || tenderCash > MAX_MONEY) return c.json({ error: "splitCash required (>0, max 2 decimals)", code: "VALIDATION" }, 400);
       if (isNaN(tenderUpi) || tenderUpi <= 0 || tenderUpi > MAX_MONEY) return c.json({ error: "splitUpi required (>0, max 2 decimals)", code: "VALIDATION" }, 400);
-      if (Math.round(round2(tenderCash + tenderUpi) * 100) !== Math.round(netTotal * 100)) {
-        return c.json({ error: `splitCash + splitUpi must equal total ${netTotal.toFixed(2)}`, code: "VALIDATION" }, 400);
+      if (Math.round(round2(tenderCash + tenderUpi) * 100) !== Math.round(total * 100)) {
+        return c.json({ error: `splitCash + splitUpi must equal total ${total.toFixed(2)}`, code: "VALIDATION" }, 400);
       }
     }
 
@@ -303,7 +311,8 @@ orders.post("/", async (c) => {
     }
     orderFingerprint = idemKey
       ? fingerprint({
-          total: netTotal,
+          total,
+          roundOff: derivedRoundOff,
           discount,
           paymentMethod,
           splitCash: tenderCash,
@@ -526,6 +535,7 @@ orders.post("/", async (c) => {
           userId: user.userId,
           total: round2(Number(total)),
           discount: round2(Number(discount)),
+          roundOff: derivedRoundOff,
           paymentMethod,
           customerId: resolvedCustomerId,
           status,

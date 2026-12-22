@@ -40,6 +40,20 @@ function receiptFields(body: Record<string, unknown>, partial = false): Record<s
     out.email = e;
   }
   if (!partial || body.receiptFooter !== undefined) out.receiptFooter = str(body.receiptFooter, 200);
+  if (!partial || body.gstEnabled !== undefined) {
+    const v = body.gstEnabled;
+    out.gstEnabled = v === true || v === "true" || v === 1 || v === "1";
+  }
+  if (!partial || body.gstRate !== undefined) {
+    const raw = body.gstRate;
+    if (raw == null || (typeof raw === "string" && raw.trim() === "")) {
+      out.gstRate = 0;
+    } else {
+      const rate = Number(raw);
+      if (!Number.isFinite(rate) || rate < 0 || rate > 28) return "Invalid gstRate (0–28)";
+      out.gstRate = Math.round((rate + Number.EPSILON) * 100) / 100;
+    }
+  }
   return out;
 }
 
