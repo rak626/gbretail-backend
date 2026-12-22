@@ -265,6 +265,14 @@ async function main() {
     return { p, qty, unitPrice, lineTotal: round2(unitPrice * qty) };
   });
   const demoSubtotal = round2(demoLines.reduce((sum, l) => sum + l.lineTotal, 0));
+
+  // Line builder for the pickup demos below: product id + qty (kg when loose).
+  function seedLine(productId: string, qty: number) {
+    const p = products.find((x) => x.id === productId);
+    if (!p) throw new Error(`seedLine: unknown demo product ${productId}`);
+    const unitPrice = p.is_loose ? (p.rate_per_kg ?? 0) : (p.price ?? 0);
+    return { p, qty, unitPrice, lineTotal: round2(unitPrice * qty) };
+  }
   const onlineOrderSeeds = [
     {
       id: "online_order_1", orderNumber: "WEB-SEED-0001", onlineUserId: "online_cust_1",
@@ -303,6 +311,118 @@ async function main() {
     });
   }
 
+  // Demo pickup orders for the online admin queue (OnlineOrder table): one per
+  // settlable status so pending → confirmed → packed can be exercised.
+  const onlinePickupSeeds = [
+    {
+      id: "online_order_3", orderNumber: "WEB-SEED-0003", onlineUserId: "online_cust_1",
+      status: "pending" as const, paymentMethod: "cod" as const, deliveryPhone: "9876500001",
+      lines: [seedLine("p3", 1), seedLine("p8", 2)],
+    },
+    {
+      id: "online_order_4", orderNumber: "WEB-SEED-0004", onlineUserId: "online_cust_2",
+      status: "confirmed" as const, paymentMethod: "upi" as const, deliveryPhone: "9876500002",
+      lines: [seedLine("p8", 2), seedLine("p1", 1.5)],
+    },
+    {
+      id: "online_order_5", orderNumber: "WEB-SEED-0005", onlineUserId: "online_cust_1",
+      status: "packed" as const, paymentMethod: "cod" as const, deliveryPhone: "9876500001",
+      lines: [seedLine("p5", 1), seedLine("p6", 0.5)],
+    },
+  ];
+  for (const o of onlinePickupSeeds) {
+    const items = o.lines.map((l) => ({
+      masterProductId: `m_${l.p.id}`,
+      shopProductId: `p1_${l.p.id}`,
+      name: l.p.name,
+      unit: l.p.unit ?? "pcs",
+      isLoose: l.p.is_loose,
+      quantity: l.p.is_loose ? null : l.qty,
+      weight: l.p.is_loose ? l.qty : null,
+      unitPrice: l.unitPrice,
+      lineTotal: l.lineTotal,
+      costPrice: l.p.costPrice ?? round2(l.unitPrice * 0.78),
+    }));
+    const subtotal = round2(o.lines.reduce((sum, l) => sum + l.lineTotal, 0));
+    const header = {
+      orderNumber: o.orderNumber, shopId: shop1.id, onlineUserId: o.onlineUserId,
+      handledByUserId: null, status: o.status, fulfilment: "pickup" as const,
+      deliveryAddress: null, deliveryPhone: o.deliveryPhone, notes: "Seed pickup order",
+      subtotal, deliveryFee: 0, total: subtotal, paymentMethod: o.paymentMethod,
+    };
+    await prisma.onlineOrder.upsert({
+      where: { id: o.id },
+      update: { ...header, items: { deleteMany: {}, create: items } },
+      create: { id: o.id, ...header, items: { create: items } },
+    });
+  }
+
+  // Pickup orders must carry a phone number — link the POS seeds to shop
+  // customers with phones so the counter pickup flow (verify last 4 digits,
+  // search by phone) works end to end.
+  const pickupCustomers = [
+    { id: "seed_cust_1", name: "Ravi Kumar", phone: "9876500001" },
+    { id: "seed_cust_2", name: "Asha Sharma", phone: "9876500002" },
+  ];
+  for (const cust of pickupCustomers) {
+    await prisma.customer.upsert({
+      where: { id: cust.id },
+      update: { name: cust.name, phone: cust.phone, shopId: shop1.id, deletedAt: null },
+      create: { id: cust.id, shopId: shop1.id, name: cust.name, phone: cust.phone },
+    });
+  }
+
+  // Demo pickup orders for the POS counter queue (Order table, channel=online):
+  // these are what the billing-screen Pickup button lists and settles, one per
+  // settlable status. No stock movement — online creation would have booked it.
+  const posPickupSeeds = [
+    {
+      id: "pickup_order_1", orderNumber: "PICK-SEED-0001", status: "pending" as const,
+      customerId: "seed_cust_1", deliveryPhone: "9876500001", notes: "Seed pickup — Ravi Kumar", minutesAgo: 30,
+      lines: [seedLine("p3", 1), seedLine("p8", 2)],
+    },
+    {
+      id: "pickup_order_2", orderNumber: "PICK-SEED-0002", status: "confirmed" as const,
+      customerId: "seed_cust_2", deliveryPhone: "9876500002", notes: "Seed pickup — Asha Sharma", minutesAgo: 120,
+      lines: [seedLine("p1", 2), seedLine("p2", 3)],
+    },
+    {
+      id: "pickup_order_3", orderNumber: "PICK-SEED-0003", status: "packed" as const,
+      customerId: "seed_cust_1", deliveryPhone: "9876500001", notes: "Seed pickup — Ravi Kumar", minutesAgo: 60,
+      lines: [seedLine("p5", 1), seedLine("p6", 0.5)],
+    },
+  ];
+  for (const o of posPickupSeeds) {
+    const items = o.lines.map((l) => ({
+      shopProductId: `p1_${l.p.id}`,
+      name: l.p.name,
+      price: l.unitPrice,
+      unit: l.p.unit ?? "pcs",
+      quantity: l.p.is_loose ? null : l.qty,
+      weight: l.p.is_loose ? l.qty : null,
+      lineTotal: l.lineTotal,
+      costPrice: l.p.costPrice ?? round2(l.unitPrice * 0.78),
+      category: l.p.category,
+    }));
+    const total = round2(o.lines.reduce((sum, l) => sum + l.lineTotal, 0));
+    const header = {
+      orderNumber: o.orderNumber, shopId: shop1.id, status: o.status, customerId: o.customerId,
+      channel: "online" as const, fulfilment: "pickup" as const,
+      deliveryPhone: o.deliveryPhone, deliveryAddress: null, notes: o.notes,
+      total, discount: 0, roundOff: 0, paymentMethod: "cash" as const,
+    };
+    await prisma.order.upsert({
+      where: { id: o.id },
+      update: { ...header, items: { deleteMany: {}, create: items } },
+      create: {
+        id: o.id, ...header,
+        orderDate: new Date(Date.now() - o.minutesAgo * 60 * 1000),
+        createdAt: new Date(Date.now() - o.minutesAgo * 60 * 1000),
+        items: { create: items },
+      },
+    });
+  }
+
   // Now that every listing points at a shared master, drop the per-shop demo
   // masters an older seed left behind. Only unused demo rows are removed.
   const obsoleteIds = products.flatMap((p) => [1, 2, 3].map((shopIndex) => `m${shopIndex}_${p.id}`));
@@ -315,6 +435,7 @@ async function main() {
   console.log(`[SEED] Users: super@gbretail.local / owner1@shop.local / owner2@shop.local / owner3@shop.local / staff1@shop.local / staff2@shop.local / staff3@shop.local (pw: ${pwSource})`);
   console.log(`[SEED] Online team: online@gbretail.local / online-staff@gbretail.local (pw: ${process.env.SEED_ONLINE_PASSWORD ? "SEED_ONLINE_PASSWORD" : "online123"})`);
   console.log(`[SEED] Storefront: ${onlineCustomers.length} online customers, ${onlineOrderSeeds.length} demo online orders (pw: ${process.env.SEED_CUSTOMER_PASSWORD ? "SEED_CUSTOMER_PASSWORD" : "customer123"})`);
+  console.log(`[SEED] Pickup demos: ${onlinePickupSeeds.length} storefront pickup orders (WEB-SEED-0003..0005) + ${posPickupSeeds.length} POS counter pickup orders (PICK-SEED-0001..0003, shop ${shop1.code})`);
   console.log(`[SEED] Shops: ${shop1.name} (${shop1.code}), ${shop2.name} (${shop2.code}), ${shop3.name} (${shop3.code})`);
 }
 
