@@ -113,12 +113,15 @@ orders.get("/", async (c) => {
     }
     if (search) where.orderNumber = { contains: search, mode: "insensitive" as const };
     if (customerQ) {
-      (where as any).customer = {
-        OR: [
-          { name: { contains: customerQ, mode: "insensitive" as const } },
-          { phone: { contains: customerQ } },
-        ],
-      };
+      // Match the linked customer's name/phone OR the order's deliveryPhone
+      // snapshot — pickup orders are found by phone at the counter even when
+      // no customer row is linked yet. Delivered filtering stays client-side
+      // in the POS pickup queue (admin history needs delivered matches).
+      (where as any).OR = [
+        { customer: { name: { contains: customerQ, mode: "insensitive" as const } } },
+        { customer: { phone: { contains: customerQ } } },
+        { deliveryPhone: { contains: customerQ } },
+      ];
     }
     if (from || to) {
       const rawStart = from ? new Date(from) : new Date(to as string);
