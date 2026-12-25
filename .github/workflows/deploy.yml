@@ -1,0 +1,97 @@
+name: deploy
+
+# Production deployment is gated on CI: Vercel's git auto-deploy is disabled
+# for main (vercel.json git.deploymentEnabled), so a push to main deploys
+# only after the test workflow has passed for that commit. Triggered when
+# the test workflow completes; the gate step re-verifies the check-run for
+# the SHA directly before deploying.
+on:
+  workflow_run:
+    workflows: ["test"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  checks: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy production
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Verify all checks passed for this commit
+        run: |
+          set -euo pipefail
+          tip="$(gh api "repos/${GITHUB_REPOSITORY}/branches/main" --jq '.commit.sha')"
+          if [ "$tip" != "$SHA" ]; then
+            echo "Commit $SHA is no longer the main tip ($tip); skipping, the newer push will deploy."
+            echo "SKIP_DEPLOY=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          for attempt in $(seq 1 30); do
+            gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" > "$RUNNER_TEMP/check-runs.json"
+            verdict="$(CHECK_RUNS_FILE="$RUNNER_TEMP/check-runs.json" python3 -c '
+          import json, os
+          with open(os.environ["CHECK_RUNS_FILE"]) as fh:
+              runs = json.load(fh)["check_runs"]
+          required = ["test"]
+          by_name = {r["name"]: r for r in runs if r["name"] in required}
+          if any(n not in by_name or by_name[n]["status"] != "completed" for n in required):
+              print("pending")
+          elif all(by_name[n]["conclusion"] == "success" for n in required):
+              print("pass")
+          else:
+              print("fail")
+          ')"
+            echo "Attempt $attempt verdict: $verdict"
+            case "$verdict" in
+              pass)
+                echo "All required checks passed for $SHA."
+                break
+                ;;
+              fail)
+                echo "::error::A required check failed for $SHA; not deploying."
+                exit 1
+                ;;
+              *)
+                if [ "$attempt" = "30" ]; then
+                  echo "::error::Required checks still not complete for $SHA after polling; not deploying."
+                  exit 1
+                fi
+                sleep 10
+                ;;
+            esac
+          done
+
+      - uses: actions/checkout@v7
+        if: env.SKIP_DEPLOY != '1'
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - uses: actions/setup-node@v7
+        if: env.SKIP_DEPLOY != '1'
+        with:
+          node-version: 24
+          cache: npm
+
+      # No --prebuilt: the backend deploys as a Vercel container, which is
+      # built server-side from Dockerfile.vercel during deploy.
+      - name: Deploy to Vercel (production)
+        if: env.SKIP_DEPLOY != '1'
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          npm install -g vercel@latest
+          vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+          vercel deploy --prod --token="$VERCEL_TOKEN"
