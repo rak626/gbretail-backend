@@ -29,7 +29,7 @@ export function signAccessToken(payload: JwtPayload): string {
   return jwt.sign(payload as object, config.jwtAccessSecret, { expiresIn: config.jwtAccessExpiresIn } as jwt.SignOptions);
 }
 
-export function signRefreshToken(payload: Pick<JwtPayload, "userId" | "shopId" | "role" | "tv">): string {
+export function signRefreshToken(payload: Pick<JwtPayload, "userId" | "shopId" | "counterId" | "role" | "tv" | "jti">): string {
   return jwt.sign(payload as object, config.jwtRefreshSecret, { expiresIn: config.jwtRefreshExpiresIn } as jwt.SignOptions);
 }
 
@@ -37,7 +37,7 @@ export function verifyAccessToken(token: string): JwtPayload {
   return jwt.verify(token, config.jwtAccessSecret) as JwtPayload;
 }
 
-export function verifyRefreshToken(token: string): Pick<JwtPayload, "userId" | "shopId" | "role" | "tv" | "jti"> & { email?: string } {
+export function verifyRefreshToken(token: string): Pick<JwtPayload, "userId" | "shopId" | "counterId" | "role" | "tv" | "jti"> & { email?: string } {
   return jwt.verify(token, config.jwtRefreshSecret) as any;
 }
 

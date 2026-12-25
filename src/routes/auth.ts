@@ -17,19 +17,28 @@ function refreshExpiryDate(): Date {
   return new Date(Date.now() + ms);
 }
 
+function isTableMissingError(e: unknown): boolean {
+  if (!e) return false;
+  const msg = e instanceof Error ? e.message : String(e);
+  const code = typeof e === "object" && e !== null && "code" in e ? (e as { code?: unknown }).code : undefined;
+  return code === "P2021" || code === "42P01" || /relation .* does not exist/i.test(msg) || /table .* does not exist/i.test(msg) || /no such table/i.test(msg);
+}
+
 async function createSession(userId: string, jti: string, refreshToken: string): Promise<void> {
   try {
     await prisma.session.create({ data: { jti, userId, refreshHash: hashRefreshToken(refreshToken), expiresAt: refreshExpiryDate() } });
-  } catch {
-    // Table missing during rollout or race — login still succeeds; refresh falls back to legacy tv check.
+  } catch (e) {
+    if (isTableMissingError(e)) return;
+    throw e;
   }
 }
 
 async function revokeSession(jti: string, replacedBy?: string): Promise<void> {
   try {
     await prisma.session.updateMany({ where: { jti, revokedAt: null }, data: { revokedAt: new Date(), ...(replacedBy ? { replacedBy } : {}) } });
-  } catch {
-    // ignore — table may not exist yet
+  } catch (e) {
+    if (isTableMissingError(e)) return;
+    throw e;
   }
 }
 
@@ -99,7 +108,7 @@ auth.post("/login", async (c) => {
     };
 
     const accessToken = signAccessToken(payload as any);
-    const refreshToken = signRefreshToken({ userId: user.id, shopId: (user as any).shopId ?? null, role: (user as any).role, tv: (user as any).tokenVersion ?? 0, jti: (payload as any).jti } as any);
+    const refreshToken = signRefreshToken({ userId: user.id, shopId: (user as any).shopId ?? null, counterId: resolvedCounterId, role: (user as any).role, tv: (user as any).tokenVersion ?? 0, jti: (payload as any).jti });
     await createSession(user.id, (payload as any).jti, refreshToken);
 
     // Set httpOnly cookies for refresh + optional access fallback
@@ -172,9 +181,31 @@ auth.post("/refresh", async (c) => {
           return c.json({ error: code === "REUSE_DETECTED" ? "Session reused — all sessions revoked, login again" : "Refresh token expired — login again", code }, 401);
         }
       } catch (e) {
-        // If the error is our own reuse-revocation path above, it already returned.
-        // prisma.session missing (rollout) → fall through to legacy behavior.
-        if (e instanceof Error && (e.message.includes("REUSE") || (e as any).code)) throw e;
+        // Session table missing (rollout) → fall through to legacy tv-only behavior below;
+        // createSession/revokeSession swallow the same error. Any other DB failure fails
+        // closed with 503 (matching requireAuth), not a misleading 401.
+        if (!isTableMissingError(e)) {
+          return c.json({ error: "Database unavailable — try again", code: "DB_NOT_CONFIGURED" }, 503);
+        }
+      }
+    }
+
+    // Counter for the new access token — mirrors login resolution rather than copying the
+    // raw User.counterId: STAFF re-resolve (assigned-active else emptiest, session-only);
+    // OWNER/SUPER reuse the counter carried in the refresh token, re-validated live;
+    // online roles have none. Legacy refresh tokens carry no counterId → null until re-login.
+    let resolvedCounterId: string | null = null;
+    if (isOnlineRole((user as any).role)) {
+      resolvedCounterId = null;
+    } else if ((user as any).role === "STAFF") {
+      if ((user as any).shopId) {
+        const sc = await resolveStaffCounter(user.id, (user as any).shopId);
+        resolvedCounterId = sc?.id ?? null;
+      }
+    } else if (typeof decoded.counterId === "string" && decoded.counterId) {
+      const counter = await prisma.counter.findUnique({ where: { id: decoded.counterId } });
+      if (counter && !(counter as any).deletedAt && (counter as any).isActive && ((user as any).role === "SUPER_ADMIN" || (counter as any).shopId === (user as any).shopId)) {
+        resolvedCounterId = counter.id;
       }
     }
 
@@ -182,6 +213,7 @@ auth.post("/refresh", async (c) => {
     const payload = {
       userId: user.id,
       shopId: (user as any).shopId ?? null,
+      counterId: resolvedCounterId,
       role: (user as any).role,
       email: (user as any).email,
       name: (user as any).name,
@@ -189,11 +221,17 @@ auth.post("/refresh", async (c) => {
       jti: nextJti,
     };
     const accessToken = signAccessToken(payload as any);
-    const newRefresh = signRefreshToken({ userId: user.id, shopId: (user as any).shopId ?? null, role: (user as any).role, tv: (user as any).tokenVersion ?? 0, jti: nextJti } as any);
-    if (incomingJti) {
-      await revokeSession(incomingJti, nextJti);
+    const newRefresh = signRefreshToken({ userId: user.id, shopId: (user as any).shopId ?? null, counterId: resolvedCounterId, role: (user as any).role, tv: (user as any).tokenVersion ?? 0, jti: nextJti });
+    try {
+      if (incomingJti) {
+        await revokeSession(incomingJti, nextJti);
+      }
+      await createSession(user.id, nextJti, newRefresh);
+    } catch {
+      // createSession/revokeSession already swallow table-missing (rollout); anything
+      // reaching here is a real DB failure — fail closed instead of issuing cookies.
+      return c.json({ error: "Database unavailable — try again", code: "DB_NOT_CONFIGURED" }, 503);
     }
-    await createSession(user.id, nextJti, newRefresh);
 
     const isProduction = config.isProduction;
     setCookie(c, "refreshToken", newRefresh, {
