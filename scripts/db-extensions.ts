@@ -10,7 +10,7 @@ const prisma = new PrismaClient({
 
 const STATEMENTS = [
   `CREATE EXTENSION IF NOT EXISTS pg_trgm`,
-  `CREATE INDEX IF NOT EXISTS "Product_name_trgm_idx" ON "Product" USING gin ("name" gin_trgm_ops)`,
+  `CREATE INDEX IF NOT EXISTS "MasterProduct_name_trgm_idx" ON "MasterProduct" USING gin ("name" gin_trgm_ops)`,
   `CREATE INDEX IF NOT EXISTS "Customer_name_trgm_idx" ON "Customer" USING gin ("name" gin_trgm_ops)`,
   `CREATE INDEX IF NOT EXISTS "Order_orderNumber_trgm_idx" ON "Order" USING gin ("orderNumber" gin_trgm_ops)`,
 ];
