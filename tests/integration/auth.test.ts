@@ -4,6 +4,32 @@ import { truncateAll, seedShop, closeTestPrisma } from "../helpers/db.js";
 
 let app: ReturnType<typeof testApp>;
 
+async function loginWithCookie(email: string, password: string, extra: Record<string, unknown> = {}) {
+  const res = await app.request("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password, ...extra }),
+  });
+  expect(res.status).toBe(200);
+  const cookie = (res.headers.getSetCookie?.() ?? []).find((c) => c.startsWith("refreshToken="))?.split(";")[0];
+  expect(cookie).toBeTruthy();
+  const data = (await res.json()) as any;
+  return { accessToken: data.accessToken as string, cookie: cookie!, counterId: data.counterId as string | null };
+}
+
+async function refreshWithCookie(cookie: string) {
+  const res = await app.request("/api/auth/refresh", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+  });
+  expect(res.status).toBe(200);
+  const nextCookie = (res.headers.getSetCookie?.() ?? []).find((c) => c.startsWith("refreshToken="))?.split(";")[0];
+  expect(nextCookie).toBeTruthy();
+  const data = (await res.json()) as any;
+  const { verifyAccessToken } = await import("../../src/lib/auth.js");
+  return { accessToken: data.accessToken as string, cookie: nextCookie!, counterId: verifyAccessToken(data.accessToken).counterId ?? null };
+}
+
 beforeAll(() => {
   app = testApp();
 });
@@ -85,6 +111,34 @@ describe("auth", () => {
     });
     expect(replay.status).toBe(401);
     expect(((await replay.json()) as any).code).toBe("REUSE_DETECTED");
+  });
+
+  it("refresh preserves the assigned staff counter in the new access token", async () => {
+    const { cookie } = await loginWithCookie("staff@test.local", "staffpass1");
+    const refreshed = await refreshWithCookie(cookie);
+    expect(refreshed.counterId).toBe("ctr_test");
+  });
+
+  it("refresh preserves an unassigned staff member's emptiest-counter fallback", async () => {
+    const { testPrisma } = await import("../helpers/db.js");
+    const { hashPassword } = await import("../../src/lib/auth.js");
+    await testPrisma().counter.create({ data: { id: "ctr_test2", shopId: "shop_test", name: "Counter 2" } });
+    await testPrisma().user.create({
+      data: { email: "staff2@test.local", name: "Staff 2", passwordHash: await hashPassword("staffpass2"), role: "STAFF" as any, shopId: "shop_test", counterId: null },
+    });
+    const { cookie, counterId } = await loginWithCookie("staff2@test.local", "staffpass2");
+    // ctr_test already has the seeded staff member assigned; ctr_test2 is emptiest.
+    expect(counterId).toBe("ctr_test2");
+    const refreshed = await refreshWithCookie(cookie);
+    expect(refreshed.counterId).toBe("ctr_test2");
+  });
+
+  it("refresh preserves an owner-chosen counter across two rotations", async () => {
+    const { cookie } = await loginWithCookie("owner@test.local", "ownerpass1", { counterId: "ctr_test" });
+    const first = await refreshWithCookie(cookie);
+    expect(first.counterId).toBe("ctr_test");
+    const second = await refreshWithCookie(first.cookie);
+    expect(second.counterId).toBe("ctr_test");
   });
 
   it("/verify fails closed on revoked session", async () => {
